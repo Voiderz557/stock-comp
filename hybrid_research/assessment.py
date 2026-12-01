@@ -4,11 +4,18 @@ from __future__ import annotations
 import json
 import re
 from datetime import date, datetime, timezone
+from typing import Annotated
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 TICKER = re.compile(r"[A-Z][A-Z0-9]{0,9}(?:[.-][A-Z0-9]{1,4})?")
+ISO_DAY = re.compile(r"(?<!\w)[0-9]{4}-[0-9]{2}-[0-9]{2}(?!\w)")
+EvidenceID = Annotated[str, StringConstraints(strip_whitespace=False)]
+
+
+class InvalidAssessment(ValueError):
+    """A fixed diagnostic code safe to return without exposing model or source text."""
 
 
 class StrictObject(BaseModel):
@@ -17,7 +24,7 @@ class StrictObject(BaseModel):
 
 class Claim(StrictObject):
     text: str = Field(min_length=1, max_length=450)
-    evidence_ids: list[str] = Field(min_length=1, max_length=5)
+    evidence_ids: list[EvidenceID] = Field(min_length=1, max_length=5)
 
 
 class Catalyst(Claim):
@@ -34,24 +41,27 @@ class Assessment(StrictObject):
     upcoming_catalysts: list[Catalyst] = Field(max_length=4)
     potential_threats: list[Claim] = Field(max_length=4)
     explanation: str = Field(min_length=1, max_length=650)
-    evidence_ids: list[str] = Field(min_length=1, max_length=8)
-
-    @field_validator("explanation")
-    @classmethod
-    def plain_text(cls, value):
-        if "://" in value:
-            raise ValueError("Citations must come from the evidence registry.")
-        return value
+    evidence_ids: list[EvidenceID] = Field(min_length=1, max_length=8)
 
 
-def wire_schema():
-    # The SDK sends a small, portable subset of JSON Schema. Pydantic enforces
-    # length/range constraints again locally, including on cached payloads.
+def _future_dates(row, day):
+    dates = set()
+    for field in ("title", "summary"):
+        for literal in ISO_DAY.findall(row[field]):
+            try:
+                if date.fromisoformat(literal) > day:
+                    dates.add(literal)
+            except ValueError:
+                continue  # Ignore impossible calendar dates in source text.
+    return dates
+
+
+def wire_schema(evidence, day):
     schema = Assessment.model_json_schema()
 
     def simplify(node):
         if isinstance(node, dict):
-            for key in ("title", "maximum", "minimum", "maxLength", "minLength", "maxItems", "minItems"):
+            for key in ("title", "maxLength", "minLength"):
                 node.pop(key, None)
             for value in node.values():
                 simplify(value)
@@ -59,6 +69,14 @@ def wire_schema():
             for value in node:
                 simplify(value)
     simplify(schema)
+    definitions = schema["$defs"]
+    definitions["EvidenceID"] = {"type": "string", "enum": [row["id"] for row in evidence]}
+    for obj in (schema, definitions["Claim"], definitions["Catalyst"]):
+        obj["properties"]["evidence_ids"]["items"] = {"$ref": "#/$defs/EvidenceID"}
+    dates = sorted({d for row in evidence for d in _future_dates(row, day)})
+    definitions["Catalyst"]["properties"]["date"] = (
+        {"anyOf": [{"type": "string", "enum": dates}, {"type": "null"}]} if dates else {"type": "null"}
+    )
     return schema
 
 
@@ -108,25 +126,34 @@ def validate_output(raw, evidence, day):
     def unique(pairs):
         result = dict(pairs)
         if len(result) != len(pairs):
-            raise ValueError("Repeated JSON field.")
+            raise InvalidAssessment("invalid_model_schema")
         return result
     if not isinstance(raw, str) or len(raw) > 24000:
-        raise ValueError("Invalid response size.")
-    value = Assessment.model_validate(json.loads(raw, object_pairs_hook=unique))
+        raise InvalidAssessment("invalid_model_schema")
+    try:
+        value = Assessment.model_validate(json.loads(raw, object_pairs_hook=unique))
+    except ValidationError as exc:
+        for error in exc.errors(include_url=False, include_context=False, include_input=False):
+            if "evidence_ids" in error["loc"]:
+                raise InvalidAssessment("invalid_model_citation") from None
+            if "date" in error["loc"]:
+                raise InvalidAssessment("invalid_model_date") from None
+        raise InvalidAssessment("invalid_model_schema") from None
+    except (ValueError, RecursionError):
+        raise InvalidAssessment("invalid_model_schema") from None
     by_id = {row["id"]: row for row in evidence}
     used = set(value.evidence_ids)
     for claim in (*value.bullish_arguments, *value.bearish_arguments, *value.upcoming_catalysts, *value.potential_threats):
         used.update(claim.evidence_ids)
         if "://" in claim.text:
-            raise ValueError("Unregistered source link.")
-    if used - by_id.keys():
-        raise ValueError("Unknown citation.")
+            raise InvalidAssessment("invalid_model_citation")
+    if "://" in value.explanation or used - by_id.keys():
+        raise InvalidAssessment("invalid_model_citation")
     for catalyst in value.upcoming_catalysts:
-        if catalyst.date is not None:
-            event_day = date.fromisoformat(catalyst.date)
-            if event_day < day or not any(catalyst.date in (by_id[k]["title"] + " " + by_id[k]["summary"])
-                                          for k in catalyst.evidence_ids):
-                raise ValueError("Unsupported future event date.")
+        if catalyst.date is not None and not any(
+            catalyst.date in _future_dates(by_id[k], day) for k in catalyst.evidence_ids
+        ):
+            raise InvalidAssessment("invalid_model_date")
     result = value.model_dump()
     result["source_links"] = [{k: row[k] for k in ("id", "title", "source", "url", "published_at")}
                               for row in evidence if row["id"] in used]
