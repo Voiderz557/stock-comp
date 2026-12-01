@@ -33,7 +33,7 @@ FUNDS = {
     "Utilities": ("XLU", "NEE SO DUK CEG AEP D SRE XEL ETR EXC"),
 }
 SECTORS = {name.lower(): name for name in FUNDS}
-SECTORS.update({"healthcare": "Health care", "information technology": "Technology"})
+SECTORS.update({"healthcare": "Health care", "information technology": "Technology", "tech": "Technology"})
 SIGNALS = {"BUY", "WAIT", "AVOID", "SELL"}
 STALE_DAYS = 5
 
@@ -111,7 +111,8 @@ def _observation(diag, rec, session):
             return None
         signals = diag.get("strategy_signals")
         if price_day == session and isinstance(signals, dict) and 0 < len(signals) <= 32:
-            votes = Counter(v for v in signals.values() if isinstance(v, str) and v in SIGNALS)
+            votes = Counter(v for name, v in signals.items()
+                            if isinstance(name, str) and name.strip() and isinstance(v, str) and v in SIGNALS)
             if votes:
                 counts = ", ".join(f"{votes[s]} {s}" for s in ("BUY", "WAIT", "AVOID", "SELL") if votes[s])
                 missing = len(signals) - sum(votes.values())
@@ -143,7 +144,7 @@ def sector_snapshot(sector, history, now):
                  if isinstance(r, dict) and isinstance(r.get("ticker"), str)}
     rows = []
     for ticker in symbols:
-        row = {"ticker": ticker, "as_of": None, "classification": "unobserved",
+        row = {"ticker": ticker, "as_of": None, "classification": "unobserved", "strategy_votes": None,
                "explanation": "No dated strategy observation for this symbol."}
         diag = diagnostics.get(ticker) or diagnostics.get(ticker.replace("-", "."))
         evidence = _observation(diag if isinstance(diag, dict) else None, shortlist.get(ticker), session) if session else None
@@ -153,6 +154,11 @@ def sector_snapshot(sector, history, now):
             classification = ("mixed" if positive and contrary else "positive" if positive else
                               "contrary" if contrary else "neutral")
             row.update(classification=classification, as_of=session.isoformat(), explanation=explanation)
+            # Only dated per-strategy observations return a Counter. A legacy
+            # signal or shortlist action supports classification alone.
+            if isinstance(votes, Counter) and max(votes.values()) <= 20:
+                row["strategy_votes"] = {signal: votes[signal] for signal in ("BUY", "WAIT", "AVOID", "SELL")}
+                row["strategy_votes"]["as_of"] = row["as_of"]
         if ticker in closes:
             day, price = closes[ticker]
             stale = (now.date() - day).days > STALE_DAYS

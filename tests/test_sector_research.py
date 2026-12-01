@@ -10,6 +10,7 @@ import pytest
 from api import cloud_repository, sector_research as research
 from api.auth import Principal, require_principal
 from api.public_app import create_app
+from api.qualitative_research import Votes
 
 
 NOW = datetime(2026, 12, 1, 17, tzinfo=timezone.utc)
@@ -33,7 +34,7 @@ def isolated(monkeypatch, tmp_path):
 
 
 def diag(*signals, day=SESSION):
-    return {"price_as_of": day, "strategy_signals": dict(enumerate(signals)), "price": 120}
+    return {"price_as_of": day, "strategy_signals": {f"Strategy {i}": v for i, v in enumerate(signals)}, "price": 120}
 
 
 def plan(**updates):
@@ -59,6 +60,7 @@ def test_coverage_is_versioned_and_available_without_a_plan():
         assert result["status"] == "unobserved" and result["as_of"] is None
         assert result["observed_count"] == result["positive_count"] == result["contrary_count"] == 0
         assert all(row["classification"] == "unobserved" and row["as_of"] is None for row in result["candidates"])
+        assert all(row["strategy_votes"] is None for row in result["candidates"])
         assert "no saved plan" in " ".join(result["notes"])
         assert research.MEMBERSHIP_DATE in " ".join(result["notes"])
         assert result["sources"][0]["url"].endswith(f"-{fund.lower()}.xlsx")
@@ -74,6 +76,10 @@ def test_dated_votes_and_shortlist_count_distinct_symbols_with_mixed_evidence():
     assert rows["AVGO"]["classification"] == "contrary" and "Exit review." in rows["AVGO"]["explanation"]
     assert rows["AAPL"]["as_of"] == SESSION and rows["INTC"]["as_of"] == SESSION
     assert rows["AMD"]["classification"] == "unobserved" and "XOM" not in rows
+    assert rows["NVDA"]["strategy_votes"] == {"BUY":1, "WAIT":0, "AVOID":1, "SELL":0, "as_of":result["as_of"]}
+    assert rows["MSFT"]["strategy_votes"] == {"BUY":0, "WAIT":1, "AVOID":0, "SELL":0, "as_of":SESSION}
+    assert rows["AMD"]["strategy_votes"] is None  # Different session.
+    assert rows["AVGO"]["strategy_votes"] is None  # Shortlist action only.
 
 
 def test_share_class_normalization_and_contrary_without_other_votes():
@@ -81,6 +87,26 @@ def test_share_class_normalization_and_contrary_without_other_votes():
     result = research.sector_snapshot("Financials", [p], NOW)
     assert (result["observed_count"],result["positive_count"],result["contrary_count"]) == (1,0,1)
     assert result["candidates"][0]["ticker"] == "BRK-B"
+    assert result["candidates"][0]["strategy_votes"] is None  # Aggregate signal only.
+
+
+@pytest.mark.parametrize("signal", ["BUY", "WAIT", "AVOID", "SELL"])
+def test_per_signal_limit_preserves_real_counts_or_withholds_the_payload(signal):
+    other = "WAIT" if signal != "WAIT" else "BUY"
+    twenty = diag(*([signal] * 20 + [other, "UNKNOWN", None]))
+    twenty["strategy_signals"]["  "] = signal
+    diagnostics = {"AAPL": twenty, "MSFT": diag(*([signal] * 21)),
+                   "NVDA": diag("UNKNOWN", None), "AMD": diag("BUY", day=None)}
+    result = research.sector_snapshot("Technology", [plan(candidate_diagnostics=diagnostics, recommendations=[])], NOW)
+    rows = {r["ticker"]: r for r in result["candidates"]}
+    expected = {name: 0 for name in ("BUY", "WAIT", "AVOID", "SELL")}
+    expected.update({signal: 20, other: 1, "as_of": SESSION})
+    assert rows["AAPL"]["strategy_votes"] == expected
+    assert Votes.model_validate(expected).model_dump() == expected
+    assert rows["MSFT"]["strategy_votes"] is None
+    assert f"21 {signal}" in rows["MSFT"]["explanation"]
+    assert rows["NVDA"]["strategy_votes"] is None
+    assert rows["AMD"]["strategy_votes"] is None
 
 
 @pytest.mark.parametrize("changes, state", [
@@ -97,6 +123,7 @@ def test_historical_and_invalid_dates(changes, state):
     assert result["status"] == state
     if state == "unobserved":
         assert result["observed_count"] == 0 and result["as_of"] is None
+        assert all(row["strategy_votes"] is None for row in result["candidates"])
 
 
 def test_existing_market_cache_adds_context_only_and_never_opens_a_future_close(tmp_path):
@@ -131,6 +158,21 @@ def test_unsupported_sector_is_rejected_before_storage():
     app.dependency_overrides[require_principal] = lambda: Principal("owner",access_token="user-token")
     with TestClient(app) as client:
         assert client.get("/v1/research/sector/anything").status_code == 422
+
+
+def test_tech_alias_returns_the_full_technology_sample(monkeypatch):
+    async def no_plan(access_token, limit):
+        assert access_token == "user-token" and limit == 1
+        return []
+
+    monkeypatch.setattr(research, "load_plan_history", no_plan)
+    app = create_app()
+    app.dependency_overrides[require_principal] = lambda: Principal("owner", access_token="user-token")
+    with TestClient(app) as client:
+        alias = client.get("/v1/research/sector/tech")
+        assert alias.status_code == 200
+        assert alias.json()["sector"] == "Technology"
+        assert alias.json() == client.get("/v1/research/sector/technology").json()
 
 
 @pytest.mark.parametrize("has_plan", [False, True])
