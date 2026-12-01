@@ -32,6 +32,7 @@ api/**
 !api/planning_profiles.py
 !api/public_app.py
 !api/qualitative_research.py
+!api/sector_research.py
 !api/security.py
 !api/snapshot_visibility.py
 !api/portfolio_valuation.py
