@@ -21,6 +21,7 @@ RUN python -m pip install -r deployment/python-api/requirements.txt \
 # The ignore allowlist limits each directory to reviewed source files.
 COPY config.py ./
 COPY api/ ./api/
+COPY hybrid_research/ ./hybrid_research/
 COPY data/ ./data/
 COPY market/ ./market/
 COPY paper_trading/ ./paper_trading/

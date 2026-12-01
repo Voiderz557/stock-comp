@@ -93,6 +93,14 @@ importing account data is a separate operation. The Sites client still needs
 the resulting API URL; this package does not change client configuration or
 existing env files/keys.
 
+## Optional ticker explanations
+
+On Render, set `OPENAI_API_KEY` to a project secret key in the OpenAI organization that holds the API credits. Store this value only in the backend environment. Use `STOCK_COMP_AI_ALLOWED_USERS` for a comma-separated list of verified Supabase user IDs. Set `STOCK_COMP_AI_ENABLED=true`, `STOCK_COMP_AI_LEDGER=supabase`, and explicit dollar amounts for `STOCK_COMP_AI_DAILY_USD` and `STOCK_COMP_AI_MONTHLY_USD`. Leaving either cap at zero disables paid requests. The default model is `gpt-4.1-mini`.
+
+Apply `supabase/migrations/20261201130000_hybrid_research_spend.sql` to the linked database before deployment. The existing service credentials access the shared spending ledger. It reserves a conservative charge before each provider request and retains the reservation when billing is uncertain. Day and month limits reset on UTC boundaries. Other applications using the same OpenAI organization have separate usage.
+
+The website requires `STOCK_COMP_NEWS_OPENAI_ENABLED=true` in the Site environment. Sign in with an allowed account, look up a ticker under Research, and choose **Explain**. An ordinary lookup makes no OpenAI request. The explanation identifies the dated evidence and compares it with the strategy votes. If the key, credit grant, or ledger is unavailable, the free research remains accessible. Set `STOCK_COMP_AI_ENABLED=false` on the backend and redeploy to pause new paid requests.
+
 ## Free Render setup, when ready to deploy
 
 `deployment/python-api/render.yaml` prepares one Free Docker web service with

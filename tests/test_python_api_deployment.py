@@ -19,7 +19,7 @@ from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOYMENT = ROOT / "deployment" / "python-api"
-DOMAIN_PACKAGES = {"api", "data", "market", "paper_trading", "strategies"}
+DOMAIN_PACKAGES = {"api", "data", "hybrid_research", "market", "paper_trading", "strategies"}
 
 
 def _rules():
@@ -96,7 +96,7 @@ def test_context_is_deny_by_default_with_only_exact_reviewed_source_files():
 
 
 @pytest.mark.parametrize("directory", [
-    "", "api/", "data/", "market/", "paper_trading/", "strategies/",
+    "", "api/", "data/", "hybrid_research/", "market/", "paper_trading/", "strategies/",
     "deployment/python-api/", "paper_trading_data/", "data_cache/",
     "historical_data/", "build/", "dist/", ".git/", ".venv/", "sites/", "web/",
 ])
@@ -260,6 +260,8 @@ assert health.status_code == 200 and health.json()['status'] == 'ok'
 assert client.get('/v1/snapshot').status_code == 503
 assert available_strategy_names()
 assert '/v1/research/opinion/{ticker}' in app.openapi()['paths']
+assert 'post' in app.openapi()['paths']['/v1/research/qualitative/{ticker}']
+assert client.post('/v1/research/qualitative/NVDA', json={}).status_code == 503
 assert not Path('paper_trading_data').exists()
 assert not list(Path.cwd().rglob('*.sqlite*'))
 print(json.dumps(health.json()))

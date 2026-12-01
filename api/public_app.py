@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from api.auth import Principal, require_principal
+from api.qualitative_research import router as qualitative_router
 from api.cloud_repository import (
     cloud_repository_configured,
     selected_portfolio, list_portfolios, create_portfolio,
@@ -194,6 +195,7 @@ def create_app() -> FastAPI:
         docs_url=None,
         redoc_url=None,
     )
+    application.include_router(qualitative_router)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=_allowed_origins(),

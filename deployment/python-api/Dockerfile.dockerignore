@@ -31,10 +31,20 @@ api/**
 !api/plan_jobs.py
 !api/planning_profiles.py
 !api/public_app.py
+!api/qualitative_research.py
 !api/security.py
 !api/snapshot_visibility.py
 !api/portfolio_valuation.py
 !api/tradingview_auto.py
+
+!hybrid_research/
+hybrid_research/**
+!hybrid_research/__init__.py
+!hybrid_research/assessment.py
+!hybrid_research/service.py
+!hybrid_research/storage.py
+!hybrid_research/sources.py
+!hybrid_research/sectors.py
 
 !data/
 data/**
