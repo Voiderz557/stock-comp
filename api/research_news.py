@@ -22,7 +22,7 @@ SUCCESS_TTL = 300
 FAILURE_TTL = 60
 
 
-def parse_news(data, ticker, now):
+def parse_news(data, ticker, now, *, issuer_only=False):
     from api.research_comparison import safe_source_url, MAX_NEWS_AGE_DAYS
     results = data.get("results")
     if not isinstance(results, list):
@@ -31,10 +31,17 @@ def parse_news(data, ticker, now):
     for item in results[:NEWS_LIMIT]:
         if not isinstance(item, dict):
             continue
+        tickers = item.get("tickers")
+        if not isinstance(tickers, list) or ticker not in tickers:
+            continue
+        # A basket or peer headline may tag the requested company in passing.
+        # Synthesis accepts only articles the provider indexes solely to this issuer.
+        if issuer_only and tickers != [ticker]:
+            continue
         url, published = item.get("article_url"), _stamp(item.get("published_utc"))
         if (not safe_source_url(url) or url in seen or not published or
             not now - timedelta(days=MAX_NEWS_AGE_DAYS) <= published <= now or
-            ticker not in (item.get("tickers") or []) or not isinstance(item.get("title"), str)):
+            not isinstance(item.get("title"), str)):
             continue
         seen.add(url)
         # Only the requested ticker's explicit provider insight is relevant.
@@ -53,7 +60,7 @@ def parse_news(data, ticker, now):
     return evidence
 
 
-async def load_news(ticker, now):
+async def load_news(ticker, now, *, issuer_only=False):
     key = os.getenv("STOCK_COMP_MASSIVE_API_KEY", "").strip()
     # Explicit acknowledgement must reflect permission to show this data in this app.
     enabled = os.getenv("STOCK_COMP_MASSIVE_NEWS_ENABLED") == "true"
@@ -86,7 +93,7 @@ async def load_news(ticker, now):
                 _cache.popitem(last=False)
         if status != "ok":
             return unavailable("News provider could not be checked. Authentication, entitlement, rate limits or network availability may need attention.")
-        evidence = parse_news(data, ticker, now)
+        evidence = parse_news(data, ticker, now, issuer_only=issuer_only)
         return evidence, {"name": "News", "status": "ok", "description": f"Checked up to {NEWS_LIMIT} articles from the last seven days; {len(evidence)} usable items. Provider sentiment is an interpretation, not a fact. Coverage is not exhaustive."}
     except (ValueError, TypeError, KeyError):
         return unavailable("News provider returned unusable data; no directional inference was made.")

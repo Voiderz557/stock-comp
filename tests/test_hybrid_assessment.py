@@ -159,7 +159,7 @@ def test_explain_metering_diagnostics_and_cache(tmp_path, scenario, expected, ca
             evidence = bounded_evidence(rows, NOW)
             payload = _json({"ticker": "ABC", "algorithm": {}, "day_utc": NOW.date().isoformat(),
                              "evidence": [{k: v for k, v in r.items() if k != "url"} for r in evidence]})
-            old_key = hashlib.sha256(_json(["qualitative-v2", "gpt-4.1-mini", payload, evidence]).encode()).hexdigest()
+            old_key = hashlib.sha256(_json(["qualitative-v3", "gpt-4.1-mini", payload, evidence]).encode()).hexdigest()
             store.put(old_key, {"raw": "old cached response", "generated_at": NOW.isoformat()})
             result = await service.analyze("ABC", rows, as_of=NOW, single_attempt=True)
             key = store.begin_attempt.call_args.args[0]
@@ -168,7 +168,7 @@ def test_explain_metering_diagnostics_and_cache(tmp_path, scenario, expected, ca
                 assert result == {"status": "unavailable", "assessment": None, "reason": expected}
                 assert store.get(key) is None
             else:
-                assert result["status"] == "ok" and result["version"] == "qualitative-v3" and not result["cached"]
+                assert result["status"] == "ok" and result["version"] == "qualitative-v4" and not result["cached"]
                 assert json.loads(store.get(key)["raw"]).keys() == OUTPUT.keys()
                 if scenario == "fenced_chunks":
                     score = json.loads(store.get(key)["raw"])["risk_score"]
@@ -192,7 +192,7 @@ def test_explain_metering_diagnostics_and_cache(tmp_path, scenario, expected, ca
         prefix, _, serialized = message.partition(" ")
         event = json.loads(serialized)
         assert prefix == "hybrid_research_response_failure" and event["reason"] == expected
-        assert event["version"] == "qualitative-v3" and set(event["known_keys"]) <= OUTPUT.keys()
+        assert event["version"] == "qualitative-v4" and set(event["known_keys"]) <= OUTPUT.keys()
         if scenario not in ("provider_schema", "quota"):
             assert event["raw_chars"] == (0 if scenario == "refusal" else len(raw))
             assert event["output_types"] == ["message"]

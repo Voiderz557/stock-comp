@@ -29,7 +29,6 @@ from hybrid_research.sectors import sector_for
 
 UTC = timezone.utc
 EASTERN = ZoneInfo("America/New_York")
-FED = "https://www.federalreserve.gov/feeds/press_monetary.xml"
 REGISTER = "https://www.federalregister.gov/api/v1/documents.json"
 # Public issuer feeds. Azure supplies product releases when corporate newsroom
 # syndication is unavailable. These sources report the issuer's own announcements.
@@ -44,11 +43,10 @@ ISSUERS = {
 ATOM = "{http://www.w3.org/2005/Atom}"
 COVERAGE_NOTE = (
     "Coverage is partial. SEC and licensed Massive news depend on server configuration and availability. "
-    "Public issuer feeds cover NVIDIA, Apple and Microsoft Azure product updates. Policy evidence is sector-filtered. "
+    "Public issuer feeds cover NVIDIA, Apple and Microsoft Azure product updates. "
+    "Sector background covers recent matching Federal Register rules and proposals. "
     "An empty list means no eligible evidence was retrieved."
 )
-AGENCIES = ("industry-and-security-bureau", "foreign-assets-control-office",
-            "trade-representative-office-of-united-states")
 CONCEPTS = {"NetIncomeLoss": "Net income (loss)",
             "RevenueFromContractWithCustomerExcludingAssessedTax": "Revenue from customer contracts"}
 FORMS = {"10-Q", "10-K", "20-F", "40-F", "8-K", "6-K"}
@@ -57,21 +55,44 @@ ITEMS = {"2.02": "Results of operations and financial condition",
          "2.01": "Completion of an acquisition or disposition of assets",
          "5.02": "Director or officer changes or compensation arrangements",
          "7.01": "Regulation FD disclosure", "8.01": "Other events"}
-RATE_SECTORS = {"financials", "real estate", "utilities", "consumer discretionary"}
 SECTOR_ALIASES = {"financial services": "financials", "information technology": "technology",
-                  "basic materials": "materials", "consumer cyclical": "consumer discretionary"}
-TRADE_TOPICS = {
-    "technology": r"semiconductors?|advanced computing|integrated circuits?|microelectronics",
-    "energy": r"petroleum|crude oil|natural gas|oilfield|oil tankers?",
-    "materials": r"alumin(?:um|ium)|steel|critical minerals?|rare earths?|copper",
-    "industrials": r"aircraft|aerospace|shipbuilding|maritime|machine tools?",
-    "financials": r"banks?|banking|financial institutions?|payment systems?",
-    "consumer discretionary": r"automobiles?|passenger vehicles?|automotive",
+                  "basic materials": "materials", "consumer cyclical": "consumer discretionary",
+                  "consumer defensive": "consumer staples", "healthcare": "health care"}
+# Require both a responsible agency and a sector subject in the published rule title.
+BIS = "industry-and-security-bureau"
+USTR = "trade-representative-office-of-united-states"
+FDA = "food-and-drug-administration"
+FERC = "federal-energy-regulatory-commission"
+SECTOR_POLICY = {
+    "technology": ((BIS, USTR), r"semiconductors?|advanced computing|integrated circuits?|microelectronics"),
+    "communication services": (("federal-communications-commission",),
+                               r"broadband|telecommunications|wireless spectrum|broadcast television"),
+    "consumer discretionary": (("national-highway-traffic-safety-administration", USTR),
+                               r"motor vehicles?|automobiles?|passenger vehicles?|automotive"),
+    "consumer staples": ((FDA, "food-safety-and-inspection-service"),
+                         r"food label(?:s|ing)|food safety|infant formula|meat products?|poultry products?|tobacco products?"),
+    "health care": ((FDA, "centers-for-medicare-medicaid-services"),
+                    r"medical devices?|prescription drugs?|medicare|medicaid|biologics"),
+    "financials": (("federal-deposit-insurance-corporation", "comptroller-of-the-currency"),
+                   r"banks?|banking|deposit insurance|depository institutions?|regulatory capital"),
+    "industrials": (("federal-aviation-administration", "federal-railroad-administration", BIS),
+                    r"aircraft|aerospace|railroads?|rail safety|shipbuilding|machine tools?"),
+    "energy": ((FERC, "pipeline-and-hazardous-materials-safety-administration", BIS),
+               r"petroleum|crude oil|natural gas|oil pipelines?"),
+    "materials": ((BIS, USTR, "environmental-protection-agency"),
+                  r"alumin(?:um|ium)|steel|critical minerals?|rare earths?|copper"),
+    "real estate": (("housing-and-urban-development-department", "federal-housing-finance-agency"),
+                    r"multifamily housing|manufactured housing|rental housing|commercial real estate"),
+    "utilities": ((FERC, "energy-department"),
+                  r"electric utilit(?:y|ies)|electric(?:ity)? transmission|electric grid|bulk[- ]power system"),
 }
-POLICY_TOPIC = r"\b(export controls?|exports?|trade restrictions?|tariffs?|duties|sanctions?|embargo(?:es)?|licenses?|importation|imports?)\b"
+_TRADE_ACTION = re.compile(r"\b(?:exports?|imports?|tariffs?|duties|trade restrictions?|sanctions?|licensing)\b", re.I)
+_NON_SECTOR_RULE = re.compile(
+    r"\b(?:airworthiness directives?|airspace|information collection|paperwork reduction|entity list|"
+    r"waivers?|tolerance exemptions?|incorporated|inc|corp(?:oration)?|llc|ltd)\b", re.I)
 _PUBLIC_BYTES = 384_000
 _TIMEOUT = 4.0
-_caches = {name: OrderedDict() for name in ("sec", "fed", "register", *ISSUERS)}
+_caches = {name: OrderedDict() for name in ("sec", "register", *ISSUERS)}
 _locks = {name: threading.Lock() for name in _caches}
 _locks["sec"] = sec._gate
 _next = dict.fromkeys(_caches, 0.0)
@@ -249,11 +270,14 @@ async def _company(symbol, cutoff):
     earnings = next((r for r in eligible if r["kind"] == "earnings"), None)
     priority = reports[:1] + ([earnings] if earnings else [])
     by_accession = {r["acc"]: r for r in priority + eligible}
-    return list(by_accession.values())[:5]
+    selected = list(by_accession.values())[:5]
+    for row in selected:
+        row["summary"] = f"{symbol} SEC filing dated {row['filed']}. {row['summary']}"
+    return selected
 
 
 async def _news(symbol, cutoff):
-    items, _ = await research_news.load_news(symbol, cutoff)
+    items, _ = await research_news.load_news(symbol, cutoff, issuer_only=True)
     result = []
     for item in items:
         at = instant(item["published_at"])
@@ -263,12 +287,13 @@ async def _news(symbol, cutoff):
         if at <= cutoff:
             result.append({**item, "id": "news:" + hashlib.sha256(item["url"].encode()).hexdigest()[:32],
                            "published_at": at.isoformat(), "kind": "news",
-                           "summary": f"Licensed publisher headline for {symbol}. {item['basis']}."})
+                           "summary": f"Licensed publisher headline indexed to {symbol} by Massive. "
+                                      f"Provider publication date {item['published_at'][:10]}."})
     return bounded_evidence(result, cutoff)[:2]
 
 
 async def _public_body(url, params=None, limit=None):
-    if url not in (FED, REGISTER) and not any(url == feed for _, feed, _ in ISSUERS.values()):
+    if url != REGISTER and not any(url == feed for _, feed, _ in ISSUERS.values()):
         raise ValueError("Unknown public evidence endpoint")
     limit = _PUBLIC_BYTES if limit is None else limit
     async with httpx.AsyncClient(timeout=3, follow_redirects=False, trust_env=False) as client:
@@ -329,74 +354,54 @@ async def _issuer(symbol, cutoff):
             kind = "earnings" if reports_results else "announcement"
             releases.append({"id": f"issuer:{symbol}:" + hashlib.sha256(link.encode()).hexdigest()[:24],
                              "title": title[:240], "url": link, "source": source, "published_at": at.isoformat(),
-                             "kind": kind, "summary": f"Issuer-reported announcement. {excerpt[:300]}"})
+                             "kind": kind, "summary": f"Issuer-reported announcement from {symbol}. {excerpt[:300]}"})
         return releases
     rows = await _cached(symbol, "releases", load, 900)
     eligible = (r for r in rows or [] if cutoff - timedelta(days=90) <= instant(r["published_at"]) <= cutoff)
     return bounded_evidence(eligible, cutoff)[:3]
 
 
-async def _fed():
-    root = _xml(await _public_body(FED))
-    releases = []
-    for item in root.findall("./channel/item")[:50]:
-        title = item.findtext("title") or ""
-        url = item.findtext("link") or ""
-        if (not re.fullmatch(r"https://www\.federalreserve\.gov/newsevents/pressreleases/monetary\d{8}[a-z]\.htm", url)
-                or not re.search(r"FOMC statement|minutes of the Federal Open Market Committee|discount rate meetings", title, re.I)):
-            continue
-        try:
-            at = _rss_time(item.findtext("pubDate"))
-        except (TypeError, ValueError, OverflowError):
-            continue
-        releases.append({"id": "fed:" + url.rsplit("/", 1)[1][:-4], "source": "Federal Reserve Board",
-                         "title": title, "url": url, "published_at": at.isoformat(), "kind": "macro",
-                         "summary": "US monetary policy release relevant to interest rates and financing costs."})
-    return releases
-
-
-async def _register(day):
-    params = {"conditions[agencies][]": AGENCIES, "conditions[publication_date][gte]": str(day - timedelta(days=45)),
-              "conditions[publication_date][lte]": str(day), "per_page": 60, "order": "newest"}
+async def _register(sector, day):
+    agencies, topic = SECTOR_POLICY[sector]
+    params = {"conditions[agencies][]": agencies, "conditions[type][]": ("RULE", "PRORULE"),
+              "conditions[publication_date][gte]": str(day - timedelta(days=45)),
+              "conditions[publication_date][lte]": str(day), "per_page": 40, "order": "newest",
+              "fields[]": ("document_number", "agencies", "publication_date", "title", "type", "pdf_url")}
     data = json.loads(await _public_body(REGISTER, params))
     releases = []
-    for row in data["results"][:60]:
-        if not isinstance(row, dict):
+    for row in data["results"][:40]:
+        if not isinstance(row, dict) or row.get("type") not in ("Rule", "Proposed Rule"):
             continue
         published, number = _day(row.get("publication_date")), row.get("document_number")
         if not published or not isinstance(number, str) or not re.fullmatch(r"\d{4}-\d{4,6}", number):
             continue
-        agency = next((a.get("name") for a in row.get("agencies") or [] if isinstance(a, dict)
-                       and a.get("slug") in AGENCIES and isinstance(a.get("name"), str)), None)
-        title, abstract = row.get("title"), row.get("abstract") or ""
-        if not agency or not isinstance(title, str) or not isinstance(abstract, str):
+        pdf = f"https://www.govinfo.gov/content/pkg/FR-{published}/pdf/{number}.pdf"
+        if row.get("pdf_url") != pdf:
             continue
-        if (re.search(r"\b(?:meeting notice|notice of (?:a |open |closed )?meeting|information collection|paperwork reduction)\b", title, re.I)
-                or not re.search(POLICY_TOPIC, title + " " + abstract[:800], re.I)):
+        agency = next((a for a in row.get("agencies") or [] if isinstance(a, dict)
+                       and a.get("slug") in agencies and isinstance(a.get("name"), str) and a["name"].strip()), None)
+        title = row.get("title")
+        if not agency or not isinstance(title, str) or _NON_SECTOR_RULE.search(title):
             continue
-        releases.append({"id": f"fr:{number}", "source": f"{agency} · Federal Register", "title": title,
-                         "url": f"https://www.govinfo.gov/content/pkg/FR-{published}/pdf/{number}.pdf",
-                         "published_at": _after_day(published).isoformat(), "kind": "geopolitical",
-                         "summary": f"{row.get('type') or 'Document'}. {abstract[:400] or title}"})
+        if agency["slug"] in (BIS, USTR) and not _TRADE_ACTION.search(title):
+            continue
+        match = re.search(rf"\b(?:{topic})\b", title, re.I)
+        if match:
+            releases.append({"id": f"fr:{number}", "source": f"{agency['name']} · Federal Register", "title": title,
+                             "url": pdf, "published_at": _after_day(published).isoformat(), "kind": "geopolitical",
+                             "summary": f"{sector.capitalize()} sector background. Topic: {match[0]}. "
+                                        f"{row['type']} published {published}."})
     return releases
 
 
 async def _policy(sector, cutoff):
     sector = sector.strip().lower() if isinstance(sector, str) else ""
     sector = SECTOR_ALIASES.get(sector, sector)
-    reads = []
-    if sector in RATE_SECTORS:
-        reads.append(_cached("fed", "monetary", _fed, 900))
-    if sector in TRADE_TOPICS:
-        day = cutoff.astimezone(EASTERN).date()
-        reads.append(_cached("register", day, lambda: _register(day), 900))
-    rows = []
-    for records in await asyncio.gather(*reads, return_exceptions=True):
-        if isinstance(records, list):
-            for r in records:
-                if r["kind"] == "macro" or re.search(rf"\b(?:{TRADE_TOPICS[sector]})\b", r["title"] + " " + r["summary"], re.I):
-                    rows.append(r)
-    eligible = (r for r in rows if cutoff - timedelta(days=45) <= instant(r["published_at"]) <= cutoff)
+    if sector not in SECTOR_POLICY:
+        return []
+    day = cutoff.astimezone(EASTERN).date()
+    rows = await _cached("register", (sector, day), lambda: _register(sector, day), 900)
+    eligible = (r for r in rows or [] if cutoff - timedelta(days=45) <= instant(r["published_at"]) <= cutoff)
     return bounded_evidence(eligible, cutoff)[:2]
 
 

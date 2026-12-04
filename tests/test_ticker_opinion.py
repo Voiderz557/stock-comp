@@ -36,6 +36,7 @@ def test_opinion_uses_all_live_strategies_without_mutating_frames():
     data = frames(); original = deepcopy(data)
     output = opinion.build_ticker_opinion("aapl", loader=lambda *args: (data, {}), now=NOW)
     assert output["ticker"] == "AAPL"
+    assert output["research_sector"] == "Technology"
     assert len(output["strategies"]) == len(opinion.live_strategy_names())
     assert output["price_as_of"] == "2026-11-02"
     assert output["regime"] is not None
@@ -80,9 +81,19 @@ def test_route_authenticated_read_only_and_errors_redacted(monkeypatch):
     with TestClient(app) as client:
         assert client.get("/v1/research/opinion/AAPL").status_code == 401
         app.dependency_overrides[require_principal] = lambda: Principal(user_id="test", access_token="test-token")
-        monkeypatch.setattr(public_app, "build_ticker_opinion", lambda ticker: {"ticker": ticker})
+        data = frames()
+        data["UNKN"] = data["AAPL"]
+        monkeypatch.setattr(public_app, "build_ticker_opinion", lambda ticker:
+                            opinion.build_ticker_opinion(ticker, loader=lambda *args: (data, {}), now=NOW))
+        monkeypatch.setattr("api.research_comparison.cached_company_profile", lambda ticker: None)
         response = client.get("/v1/research/opinion/AAPL").json()
         assert response["ticker"] == "AAPL" and response["external_context"]["assessment"] == "INCONCLUSIVE"
+        assert response["price"] and response["research_sector"] == "Technology" and response["company"] is None
+        unknown = client.get("/v1/research/opinion/UNKN").json()
+        assert unknown["price"] and unknown["research_sector"] is None
+        monkeypatch.setattr("api.research_comparison.cached_company_profile", lambda ticker: {"sector": "Manufacturing"})
+        classified = client.get("/v1/research/opinion/AAPL").json()
+        assert classified["research_sector"] == "Technology" and classified["company"]["sector"] == "Manufacturing"
         def fail(ticker): raise RuntimeError("PRIVATE_TOKEN")
         monkeypatch.setattr(public_app, "build_ticker_opinion", fail)
         response = client.get("/v1/research/opinion/AAPL")

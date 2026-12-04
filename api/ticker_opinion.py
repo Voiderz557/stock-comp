@@ -6,6 +6,7 @@ import threading
 import pandas as pd
 
 from api.external_research import _symbol
+from hybrid_research.sectors import sector_for
 from market.regime import compute_market_features, classify_market_regime
 from market.strategy_selector import recommend_strategy
 from paper_trading.prices import completed_daily_close_frame, latest_daily_close_quote
@@ -104,7 +105,9 @@ def _build(ticker, loader, now):
         for date, value in stock_frame["Close"].tail(252).items():
             if pd.notna(value) and math.isfinite(float(value)) and float(value) > 0:
                 history.append({"date": pd.Timestamp(date).date().isoformat(), "close": float(value)})
-    return {"ticker": ticker, "price_history": history, "as_of": now.isoformat(), "price": quote["price"] if quote else None,
+    sector = sector_for(ticker)
+    return {"ticker": ticker, "research_sector": sector if sector != "Unclassified" else None,
+            "price_history": history, "as_of": now.isoformat(), "price": quote["price"] if quote else None,
             "price_as_of": quote["as_of"][:10] if quote else None, "summary": summary,
             "strategies": results, "regime": regime, "warnings": warnings,
             "scope": "Rule-based research opinion, not AI or a trade order. Daily closes, not live prices. Scores are strategy-specific, not probabilities. Cash, holdings and competition eligibility have not been checked; use the daily plan for allocations."}
