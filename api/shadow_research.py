@@ -24,6 +24,7 @@ PAGE_SIZE = 40
 MAX_PAGES = 32
 IMPORT_BYTES = 2 * 1024 * 1024
 IMPORT_EVENTS = 250
+PUBLIC_FEED_URL = "https://stock-comp-private-preview.voider123.chatgpt.site/api/v1/research/shadow/feed"
 STALE_AFTER = timedelta(hours=4)
 PUBLIC_RETURNS = ("stock_return_pct", "spy_return_pct", "peer_return_pct")
 
@@ -87,6 +88,40 @@ def load_feed():
         return empty_report("incomplete")
 
 
+async def fetch_public_feed():
+    """Fetch only the vetted Sites export. This client carries no request identity."""
+    headers = {"Accept": "application/json", "Accept-Encoding": "identity", "Cache-Control": "no-cache"}
+    async with httpx.AsyncClient(timeout=5, follow_redirects=False, trust_env=False) as client:
+        async with client.stream("GET", PUBLIC_FEED_URL, headers=headers) as response:
+            if response.status_code == 404:
+                return empty_report("not_configured")
+            if (response.status_code != 200 or
+                    response.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json" or
+                    response.headers.get("content-encoding", "identity").lower() != "identity"):
+                return empty_report("incomplete")
+            size = response.headers.get("content-length")
+            if size is not None and not 0 < int(size) <= IMPORT_BYTES:
+                return empty_report("incomplete")
+            body = bytearray()
+            async for chunk in response.aiter_raw():
+                if len(chunk) + len(body) > IMPORT_BYTES:
+                    return empty_report("incomplete")
+                body.extend(chunk)
+            if size is not None and len(body) != int(size):
+                return empty_report("incomplete")
+            return parse_feed(body, max_events=IMPORT_EVENTS)
+
+
+async def hosted_feed():
+    if (os.environ.get("STOCK_COMP_SHADOW_FEED_FILE", "").strip() or
+            os.environ.get("STOCK_COMP_SHADOW_HOSTED_FEED", "").lower() != "true"):
+        return await asyncio.to_thread(load_feed)
+    try:
+        return await asyncio.wait_for(fetch_public_feed(), timeout=8)
+    except (TimeoutError, httpx.HTTPError, ValueError):
+        return empty_report("incomplete")
+
+
 def imported_event(row, started, exported):
     event = public_event(row, started, exported)
     if row.keys() - {*EVENT_FIELDS, "research_phase", "market_outcome"}:
@@ -106,11 +141,13 @@ def imported_event(row, started, exported):
     return event
 
 
-def parse_feed(data, *, local=False):
+def parse_feed(data, *, local=False, max_events=None):
     try:
         raw = json.loads(data, parse_constant=finite_float, parse_float=finite_float)
         if type(raw["schema_version"]) is not int or raw["schema_version"] != 1 or not isinstance(raw["events"], list):
             raise ValueError("Invalid export")
+        if max_events is not None and len(raw["events"]) > max_events:
+            raise ValueError("Public feed exceeds the observation limit")
         if local:
             if len(raw["events"]) > IMPORT_EVENTS:
                 raise HTTPException(413, "A public export can contain at most 250 observations.")
@@ -299,7 +336,7 @@ async def compare_report(report, principal, account, *, origin):
 @router.get("/v1/research/shadow")
 async def shadow_report(principal: Principal = Depends(require_principal)):
     account = scoped_account(principal)
-    return await compare_report(await asyncio.to_thread(load_feed), principal, account, origin="hosted")
+    return await compare_report(await hosted_feed(), principal, account, origin="hosted")
 
 
 @router.post("/v1/research/shadow/compare")

@@ -19,6 +19,16 @@ refreshing the PostgREST schema cache, set the value to `true` in each updated
 runtime to forward the specific snapshot cause and enable journal pagination.
 Changing this setting affects future requests. Past causes are never inferred.
 
+## Hosted shadow feed
+
+The Render image enables `STOCK_COMP_SHADOW_HOSTED_FEED=true`. Authenticated
+`GET /v1/research/shadow` reads the fixed Sites public export when
+`STOCK_COMP_SHADOW_FEED_FILE` is unset. The upstream request is anonymous.
+The API joins the selected portfolio's history after reading the export.
+An explicitly configured file takes precedence, including when it is missing.
+An unavailable upstream produces incomplete coverage. `POST /v1/research/shadow/compare`
+accepts a local public export independently of the hosted source.
+
 ## Safe build context
 
 Run a future build from the **repository root**, using Docker with support for

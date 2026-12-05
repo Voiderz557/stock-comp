@@ -7,6 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     HOME=/tmp/stock-comp \
     XDG_CACHE_HOME=/tmp/stock-comp/cache \
+    STOCK_COMP_SHADOW_HOSTED_FEED=true \
     STOCK_COMP_CACHE_DIR=/tmp/stock-comp/market-data
 
 WORKDIR /app

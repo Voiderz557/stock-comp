@@ -1,4 +1,5 @@
 """Offline hosted route tests with a real ledger export, scorer, JWT, and mocked account storage."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace
@@ -14,6 +15,8 @@ import pytest
 from api import auth, shadow_research as report
 from api.public_app import create_app
 from monitoring import shadow_comparison as scoring, shadow_ledger as ledger
+
+HTTP_CLIENT = httpx.AsyncClient
 
 OWNER, ACCOUNT, OTHER = (str(UUID(int=n)) for n in (1, 2, 3))
 ROUTE = "/v1/research/shadow"
@@ -64,6 +67,7 @@ def public_file(tmp_path, monkeypatch):
 
 @pytest.fixture
 def hosted(monkeypatch):
+    monkeypatch.delenv("STOCK_COMP_SHADOW_HOSTED_FEED", raising=False)
     monkeypatch.delenv("STOCK_COMP_API_DEMO_MODE", raising=False)
     monkeypatch.setenv("STOCK_COMP_SUPABASE_URL", "https://auth.invalid")
     monkeypatch.setenv("STOCK_COMP_SUPABASE_PUBLISHABLE_KEY", "public-fixture")
@@ -97,6 +101,68 @@ def hosted(monkeypatch):
     client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(service), **kw))
     return TestClient(create_app()), headers, rows, calls
+
+
+def test_trusted_hosted_reader_keeps_web_feed_public_and_plan_join_scoped(hosted, public_file, monkeypatch):
+    client, auth_headers, _, storage_calls = hosted
+    data = public_file.read_bytes()
+    public_requests = []
+    storage_client = httpx.AsyncClient
+
+    def feed(request):
+        public_requests.append(request)
+        assert str(request.url) == report.PUBLIC_FEED_URL and request.method == "GET"
+        assert not {"authorization", "cookie", "x-portfolio-id", "apikey"} & set(request.headers)
+        return httpx.Response(200, headers={"content-type": "application/json; charset=utf-8"},
+                              stream=httpx.ByteStream(data))
+
+    def transport(**kw):
+        if kw.get("trust_env") is False:
+            assert kw["follow_redirects"] is False and kw["timeout"] == 5
+            return HTTP_CLIENT(transport=httpx.MockTransport(feed), **kw)
+        return storage_client(**kw)
+
+    monkeypatch.setattr(httpx, "AsyncClient", transport)
+    monkeypatch.setenv("STOCK_COMP_SHADOW_HOSTED_FEED", "true")
+    assert client.get(ROUTE, headers=auth_headers).json()["origin"] == "hosted"
+    monkeypatch.setenv("STOCK_COMP_SHADOW_FEED_FILE", str(public_file) + ".missing")
+    assert client.get(ROUTE, headers=auth_headers).json()["status"] == "not_configured"
+    monkeypatch.delenv("STOCK_COMP_SHADOW_FEED_FILE")
+    assert client.get(ROUTE).status_code == 401
+    assert client.get(ROUTE, headers={"Authorization": auth_headers["Authorization"]}).status_code == 422
+    assert not public_requests
+    storage_calls.clear()
+    result = client.get(ROUTE, headers=auth_headers).json()
+    assert result["status"] == "ok" and result["origin"] == "hosted" and result["account_id"] == ACCOUNT
+    assert result["events"][0]["plan"]["plan_id"] == plan()["id"]
+    assert result["primary_statistics"] and storage_calls
+    assert client.post(ROUTE + "/compare", headers=auth_headers, json=json.loads(data)).json()["origin"] == "local_unverified"
+    assert len(public_requests) == 1
+
+
+@pytest.mark.parametrize("status,headers,body", [
+    (302, {"location": "https://elsewhere.invalid/export"}, b""),
+    (503, {}, b""), (200, {"content-type": "text/html"}, b"<html>"),
+    (200, {"content-type": "application/json", "content-length": "9999999"}, b"{}"),
+    (200, {"content-type": "application/json"}, b"x" * (report.IMPORT_BYTES + 1)),
+    (200, {"content-type": "application/json"}, b'{"schema_version": 2}'),
+    (200, {"content-type": "application/json"}, json.dumps({"schema_version": 1, "events": [{}] * 251}).encode()),
+    (200, {"content-type": "application/json", "content-encoding": "gzip"}, b"unexpected encoding"),
+    (0, {}, b""),
+], ids=["redirect", "unpopulated", "html", "declared-limit", "stream-limit", "schema", "event-limit", "encoding", "timeout"])
+def test_trusted_reader_fails_closed_without_followup(monkeypatch, status, headers, body):
+    requests = []
+    def service(request):
+        requests.append(str(request.url))
+        if status == 0:
+            raise httpx.ReadTimeout("testing upstream timeout")
+        return httpx.Response(status, headers=headers, stream=httpx.ByteStream(body))
+    monkeypatch.delenv("STOCK_COMP_SHADOW_FEED_FILE", raising=False)
+    monkeypatch.setenv("STOCK_COMP_SHADOW_HOSTED_FEED", "true")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: HTTP_CLIENT(transport=httpx.MockTransport(service), **kw))
+    result = asyncio.run(report.hosted_feed())
+    assert result["status"] == "incomplete" and result["events"] == []
+    assert requests == [report.PUBLIC_FEED_URL]
 
 
 def test_authentication_selection_and_missing_export(hosted, monkeypatch, tmp_path):
