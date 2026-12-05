@@ -21,6 +21,7 @@ class Principal:
     email: str | None = None
     is_demo: bool = False
     access_token: str | None = field(default=None, repr=False, compare=False)
+    is_anonymous: bool = False
 
 
 def _truthy(value: str | None) -> bool:
@@ -93,4 +94,5 @@ def require_principal(authorization: str | None = Header(default=None)) -> Princ
         user_id=user_id,
         email=email if isinstance(email, str) else None,
         access_token=token,
+        is_anonymous=payload.get("is_anonymous") is True,
     )

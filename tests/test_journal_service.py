@@ -96,6 +96,30 @@ def test_success_and_sequential_accounts_do_not_share_journal_results(monkeypatc
     assert second["entries"][0]["outcomes"][0]["stock_return"] == pytest.approx(.05)
 
 
+def test_large_plan_resumes_at_next_recommendation_and_covers_every_symbol(monkeypatch):
+    monkeypatch.setenv("STOCK_COMP_ACTIVITY_HISTORY_ENABLED", "true")
+    plan_id = "00000000-0000-4000-8000-000000000001"
+    rows = history(plan_id)
+    rows[0]["recommendations"] = [{"ticker": f"T{i:03}", "rank": 1, "status": "DISMISSED"} for i in range(106)]
+    async def load(token, name, args):
+        assert token == "caller" and args["p_start_plan_id"] in (None, plan_id)
+        return rows
+    monkeypatch.setattr(service, "_call_rpc", load)
+    monkeypatch.setattr(service, "load_market_data", lambda tickers, *a, **kw: (frames(tickers), {}))
+    collected = []
+    cursor = None
+    for size in [49, 49, 8]:
+        page = asyncio.run(service.load_journal_page("caller", cursor))
+        assert len(page["entries"]) == size
+        assert not page["deferred_symbols"]
+        assert all(outcome["status"] == "complete" for entry in page["entries"] for outcome in entry["outcomes"])
+        collected.extend((e["recommendation_index"], e["ticker"]) for e in page["entries"])
+        cursor = page["next_cursor"]
+    assert cursor is None
+    assert collected == [(i, f"T{i:03}") for i in range(106)]
+    assert len(rows[0]["recommendations"]) == 106
+
+
 @pytest.mark.parametrize("rows", [[], history()])
 def test_no_fetch_request_skips_loader(monkeypatch, rows):
     if rows:
@@ -230,16 +254,23 @@ def test_submission_failure_releases_slot(monkeypatch):
     assert slot_available()
 
 
-def test_empty_prices_warn_even_while_all_horizons_are_maturing(monkeypatch):
-    monkeypatch.setattr(service, "load_market_data", lambda tickers, *_a, **_k: (
-        {ticker: pd.DataFrame() for ticker in tickers}, {},
-    ))
+@pytest.mark.parametrize("signal,load_status,outcome_status,expected_calls", [
+    ("2026-10-22", "not_needed", "maturing", 0),
+    ("2026-01-05", "partial", "unavailable", 1),
+])
+def test_empty_prices_distinguish_unrequested_and_missing_mature_history(monkeypatch, signal, load_status, outcome_status, expected_calls):
+    calls = []
+    def empty_prices(tickers, *args, **kwargs):
+        calls.append(tickers)
+        return {ticker: pd.DataFrame() for ticker in tickers}, {}
+    monkeypatch.setattr(service, "load_market_data", empty_prices)
     rows = history()
-    rows[0].update(generated_at="2026-10-22T22:00:00Z", market_as_of="2026-10-22")
+    rows[0].update(generated_at=signal + "T22:00:00Z", market_as_of=signal)
     result = asyncio.run(service.load_journal(rows))
-    assert result["price_load_status"] == "partial"
-    assert result["warnings"]
-    assert all(item["status"] == "maturing" for item in result["entries"][0]["outcomes"])
+    assert len(calls) == expected_calls
+    assert result["price_load_status"] == load_status
+    assert bool(result["warnings"]) == (load_status == "partial")
+    assert all(item["status"] == outcome_status for item in result["entries"][0]["outcomes"])
 
 
 @pytest.mark.parametrize("expire_before_first", [False, True])

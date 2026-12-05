@@ -22,6 +22,7 @@ RUN python -m pip install -r deployment/python-api/requirements.txt \
 COPY config.py ./
 COPY api/ ./api/
 COPY hybrid_research/ ./hybrid_research/
+COPY monitoring/ ./monitoring/
 COPY data/ ./data/
 COPY market/ ./market/
 COPY paper_trading/ ./paper_trading/

@@ -36,6 +36,7 @@ api/**
 !api/security.py
 !api/snapshot_visibility.py
 !api/portfolio_valuation.py
+!api/holding_watch.py
 !api/tradingview_auto.py
 
 !hybrid_research/
@@ -80,3 +81,8 @@ strategies/**
 !strategies/momentum_v2.py
 !strategies/registry.py
 !strategies/relative_strength_momentum_v1.py
+
+!monitoring/
+monitoring/**
+!monitoring/__init__.py
+!monitoring/storage.py

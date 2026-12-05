@@ -48,6 +48,9 @@ def filings(dates=None):
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
     research._cache.clear()
+    for flag in ("STOCK_COMP_MASSIVE_NEWS_ENABLED", "STOCK_COMP_EARNINGS_CALENDAR_DISPLAY_AUTHORIZED",
+                 "STOCK_COMP_HOUSE_INDEX_METADATA_ENABLED"):
+        monkeypatch.delenv(flag, raising=False)
     monkeypatch.setattr(research, "_next_request", 0.0)
     monkeypatch.setenv("STOCK_COMP_SEC_USER_AGENT", "Unit Tests tests@example.test")
     # Every test must explicitly install its transport before network use.

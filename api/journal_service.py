@@ -1,7 +1,7 @@
 """Explicit journal refresh using cached market data, never cached user data.
 
-Route integration: await load_journal(await load_plan_history(access_token)).
-Call only on explicit action. Authentication/account reads belong to the route.
+The authenticated route calls load_journal_page with the caller's JWT and
+optional continuation. Only an explicit journal request loads prices.
 One market load per process is allowed; busy requests return immediately. A
 timeout or disconnected caller does not free capacity while its thread runs.
 The monotonic deadline stops the sequential loader before its next ticker.
@@ -14,14 +14,19 @@ results are request-local. No portfolio store or account writes are involved.
 from __future__ import annotations
 
 import asyncio
+import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 from time import monotonic
 
-from api.recommendation_journal import build_recommendation_journal
+from fastapi import HTTPException
+
+from api.cloud_repository import _call_rpc, activity_history_enabled
+from api.recommendation_journal import MAX_SYMBOLS, build_recommendation_journal
 from data.market_data import load_market_data
 
 PRICE_LOAD_TIMEOUT_SECONDS = 30.0
+JOURNAL_PAGE_SIZE = 5
 _LOAD_SLOT = BoundedSemaphore(1)
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="journal-prices")
 
@@ -60,6 +65,52 @@ def _consume_exception(future):
 def _unavailable(result, status, warning):
     result["price_load_status"] = status
     result["warnings"].append(warning)
+    return result
+
+
+async def load_journal_page(access_token: str, cursor: str | None = None) -> dict:
+    """Resume at a saved plan and rank-ordered row. Reserve one price slot for SPY."""
+    start_id, offset = None, 0
+    if cursor is not None:
+        match = re.fullmatch(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?::([1-9][0-9]{0,8}))?", cursor, re.I)
+        if not match:
+            raise HTTPException(422, "Invalid journal cursor.")
+        start_id, offset = match[1].lower(), int(match[2] or 0)
+    paged = activity_history_enabled()
+    if cursor is not None and not paged:
+        raise HTTPException(409, "Journal paging is unavailable. Reload the journal.")
+    limit = JOURNAL_PAGE_SIZE + 1 if paged else 20
+    args = {"p_limit": limit}
+    if paged:
+        args["p_start_plan_id"] = start_id
+    rows = await _call_rpc(access_token, "get_account_plan_history", args)
+    if not isinstance(rows, list) or len(rows) > limit or any(
+        not isinstance(row, dict) or not isinstance(row.get("recommendations"), list) or not row.get("id")
+        for row in rows
+    ):
+        raise HTTPException(502, "Journal history returned an invalid page.")
+    if not paged:
+        return await load_journal(rows)
+    if start_id and (not rows or rows[0]["id"] != start_id or (offset and offset >= len(rows[0]["recommendations"]))):
+        raise HTTPException(409, "Journal page changed. Reload the journal.")
+    page, next_cursor = [], None
+    remaining = MAX_SYMBOLS - 1
+    for index, row in enumerate(rows):
+        if index == JOURNAL_PAGE_SIZE or remaining == 0:
+            next_cursor = row["id"]
+            break
+        recs = row["recommendations"]
+        batch = recs[offset:offset + remaining]
+        if offset or len(batch) != len(recs):
+            row = {**row, "recommendations": batch, "recommendation_offset": offset}
+        page.append(row)
+        if offset + len(batch) < len(recs):
+            next_cursor = f"{row['id']}:{offset + len(batch)}"
+            break
+        remaining -= len(batch)
+        offset = 0
+    result = await load_journal(page)
+    result["next_cursor"] = next_cursor
     return result
 
 

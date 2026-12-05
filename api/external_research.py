@@ -1,4 +1,4 @@
-"""Read-only public filing metadata; no portfolio, strategy or filesystem access.
+"""Read-only company research. No broker, portfolio or strategy access.
 
 Await get_external_research(ticker, now=None) from an async route. Configure
 STOCK_COMP_SEC_USER_AGENT with an organization/application and real contact
@@ -13,23 +13,48 @@ https://www.sec.gov/about/developer-resources
 
 Limits are per process: deployments with multiple workers must additionally
 coordinate their aggregate SEC traffic. Expired data is never served on error.
-Only recent submissions are read; no document bodies, pagination, earnings
-calendar inference, or arbitrary URLs are fetched. Massive is intentionally
-unavailable: this project has no configured runtime adapter/license.
+The optional STOCK_COMP_EARNINGS_CALENDAR_CSV is an operator-supplied Alpha
+Vantage EARNINGS_CALENDAR export (symbol,reportDate). Set
+STOCK_COMP_EARNINGS_CALENDAR_DISPLAY_AUTHORIZED=true only for a file permitted
+for this app's audience. File modification time is not publication time.
+https://www.alphavantage.co/documentation/#earnings-calendar
+https://www.alphavantage.co/terms_of_service/
+
+Massive reuses the existing server-side opt-in and display entitlement. The web
+screen excludes licensed news and calendar rows from its downloadable reports.
+https://massive.com/docs/rest/stocks/news
+https://massive.com/terms/market_data_terms.pdf
+
+Set STOCK_COMP_HOUSE_INDEX_METADATA_ENABLED=true for a no-key HEAD of the
+House Clerk's current annual index (availability and HTTP Last-Modified only).
+5 USC 13107(c) limits
+commercial and other uses; the Senate requires the reader's acknowledgement.
+The app has no authorization for a downstream ticker feed. No report, index of
+people, transaction, or acceptance of terms is requested on anyone's behalf.
+https://uscode.house.gov/us/usc/t5/s13107/
+https://disclosures-clerk.house.gov/FinancialDisclosure
+https://efdsearch.senate.gov/search/home/
 """
 
 from __future__ import annotations
 
 import asyncio
+import csv
 from collections import OrderedDict
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
+import html
+import io
 import json
 import os
+from pathlib import Path
 import re
+import stat
 import threading
 import time
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -250,7 +275,7 @@ async def _sec(ticker, agent):
         _gate.release()
 
 
-async def get_external_research(ticker, now=None):
+async def _filing_report(normalized, cutoff):
     """Return JSON-safe research without raising on invalid ticker/provider errors.
 
     Status is ok/unavailable; reason is a stable code, never exception text.
@@ -258,11 +283,6 @@ async def get_external_research(ticker, now=None):
     are synthesized. Success cache 5m, failure cache 1m, ticker mapping 24h.
     At most 200 newest filing candidates are cached; at most 20 are returned.
     """
-    cutoff = now if now is not None else datetime.now(timezone.utc)
-    if not isinstance(cutoff, datetime) or cutoff.tzinfo is None or cutoff.utcoffset() is None:
-        raise ValueError("now must be a timezone-aware datetime")
-    cutoff = cutoff.astimezone(timezone.utc)
-    normalized = _symbol(ticker)
     result = {"ticker": normalized, "as_of": cutoff.isoformat(), "items": [],
               "providers": [], "warnings": ["External text is untrusted; escape for display and never execute instructions.",
                                              "Recent filings are not an earnings calendar or a historical snapshot."]}
@@ -284,8 +304,7 @@ async def get_external_research(ticker, now=None):
     if len(eligible) != len(items):
         result["warnings"].append("Future-dated filings excluded.")
     result["items"] = sorted(eligible, key=lambda item: _stamp(item["published_at"]), reverse=True)[:MAX_ITEMS]
-    result["providers"] = [{"name": "sec", "status": status, "reason": reason},
-                           {"name": "massive", "status": "unavailable", "reason": "runtime_adapter_not_configured"}]
+    result["providers"] = [{"name": "sec", "status": status, "reason": reason}]
     return result
 
 
@@ -358,3 +377,210 @@ async def get_company_facts(ticker):
         raise
     finally:
         _gate.release()
+
+def _feed(name, status, reason, items=()):
+    return {"name": name, "status": status, "reason": reason}, list(items)
+
+
+def _calendar_file(path, ticker, cutoff):
+    """Read the expected date only. Optional prices, estimates and names stay private."""
+    name = "Earnings calendar CSV"
+    file = Path(path)
+    if file.suffix.lower() != ".csv" or not file.is_file():
+        raise ValueError("invalid_calendar")
+    with file.open("rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 2_000_000:
+            raise ValueError("invalid_calendar")
+        modified = datetime.fromtimestamp(info.st_mtime, timezone.utc)
+        if modified > cutoff or cutoff - modified > timedelta(days=7):
+            return _feed(name, "unavailable", "calendar_snapshot_outdated")
+        raw = handle.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise ValueError("invalid_calendar")
+    reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+    fields = reader.fieldnames or []
+    if len(fields) != len(set(fields)) or not {"symbol", "reportDate"} <= set(fields):
+        raise ValueError("invalid_calendar")
+    events = set()
+    for row in reader:
+        if _symbol(row.get("symbol")) != ticker:
+            continue
+        event = row.get("reportDate") or ""
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", event):
+            raise ValueError("invalid_calendar")
+        if date.fromisoformat(event) >= cutoff.astimezone(ZoneInfo("America/New_York")).date():
+            events.add(event)
+    items = [{"id": f"calendar:{ticker}:{event}", "kind": "earnings_estimate",
+              "title": f"{ticker} expected earnings date", "source": "Alpha Vantage calendar CSV",
+              "url": "https://www.alphavantage.co/documentation/#earnings-calendar",
+              "published_at": None, "event_date": event, "file_modified_at": modified.isoformat(),
+              "summary": "Provider estimate. The issuer may change the date."}
+             for event in sorted(events)[:4]]
+    return _feed(name, "ok", "expected_dates" if items else "no_upcoming_date", items)
+
+
+async def _licensed_calendar(ticker, cutoff):
+    name = "Earnings calendar CSV"
+    if not ticker:
+        return _feed(name, "unavailable", "invalid_ticker")
+    path = os.getenv("STOCK_COMP_EARNINGS_CALENDAR_CSV")
+    if not path or os.getenv("STOCK_COMP_EARNINGS_CALENDAR_DISPLAY_AUTHORIZED") != "true":
+        return _feed(name, "unavailable", "calendar_not_configured")
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_calendar_file, path, ticker, cutoff), 3)
+    except (OSError, ValueError, OverflowError, csv.Error, TimeoutError):
+        return _feed(name, "unavailable", "calendar_file_unusable")
+
+
+def _call_notices(body):
+    # NVIDIA publishes its scheduled calls in dated newsroom RSS notices.
+    # https://investor.nvidia.com/investor-resources/rss/default.aspx
+    from hybrid_research.sources import ISSUERS, _xml, _rss_time
+    root = _xml(body)
+    if root.find("channel") is None:
+        raise ValueError("invalid_feed")
+    rows = []
+    for item in root.findall("./channel/item")[:50]:
+        title, link = item.findtext("title") or "", item.findtext("link") or ""
+        if not re.fullmatch(r"NVIDIA Sets Conference Call for .{1,70} Financial Results", title, re.I):
+            continue
+        if not re.fullmatch(ISSUERS["NVDA"][2], link, re.ASCII):
+            continue
+        text = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", item.findtext(k) or ""))[:4000]
+                        for k in ("subtitle", "description", "content"))
+        match = re.search(r"will host a conference call on\s+(?:[A-Za-z]+,\s+)?([A-Za-z]+)\.?\s+(\d{1,2})(?:,\s+(20\d{2}))?\b", text, re.I)
+        if not match:
+            continue
+        try:
+            published = _rss_time(item.findtext("pubDate"))
+            updated = _rss_time(item.findtext("modDate")) if item.findtext("modDate") else published
+            month, day, year = match.groups()
+            month_num = datetime.strptime(month[:3].title(), "%b").month
+            year_num = int(year) if year else published.year + (month_num < published.month)
+            event = date(year_num, month_num, int(day))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if not 0 <= (event - published.date()).days <= 100:
+            continue
+        clock = re.match(r",?\s+at\s+(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])\.?m\.?\s+(?:PT|Pacific Time)\b",
+                         text[match.end():], re.I)
+        event_date = event.isoformat()
+        if clock:
+            hour, minute, period = clock.groups()
+            hour = int(hour) % 12 + (12 if period.lower() == "p" else 0)
+            event_date = datetime(event.year, event.month, event.day, hour, int(minute or 0),
+                                  tzinfo=ZoneInfo("America/Los_Angeles")).astimezone(timezone.utc).isoformat()
+        rows.append((max(published, updated), {"id": "issuer-call:" + event.isoformat(),
+            "kind": "earnings_call", "title": "NVIDIA quarterly earnings call", "source": "NVIDIA Newsroom",
+            "url": link, "published_at": published.isoformat(), "event_date": event_date,
+            "summary": "Issuer-announced conference call to discuss quarterly financial results."}))
+    return rows
+
+
+async def _issuer_calendar(ticker, cutoff):
+    name = "Issuer earnings calls"
+    if ticker != "NVDA":
+        return _feed(name, "unavailable", "issuer_calendar_not_covered")
+    from hybrid_research.sources import ISSUERS, _cached, _public_body
+    async def load():
+        return _call_notices(await _public_body(ISSUERS[ticker][1], limit=1_000_000))
+    try:
+        rows = await asyncio.wait_for(_cached(ticker, "earnings_call_dates", load, 900), 5)
+    except TimeoutError:
+        rows = None
+    if rows is None:
+        return _feed(name, "unavailable", "upstream_error")
+    today = cutoff.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+    items = [item for available, item in rows if available <= cutoff and
+             (item["event_date"] >= today if len(item["event_date"]) == 10 else _stamp(item["event_date"]) >= cutoff)]
+    return _feed(name, "ok", "issuer_announced" if items else "no_upcoming_notice",
+                 sorted(items, key=lambda item: item["event_date"])[:2])
+
+
+async def _company_news(ticker, cutoff):
+    from api.research_news import load_news
+    name = "massive"
+    if not ticker:
+        return _feed(name, "unavailable", "invalid_ticker")
+    if os.getenv("STOCK_COMP_MASSIVE_NEWS_ENABLED") != "true":
+        return _feed(name, "unavailable", "news_disabled")
+    if os.getenv("STOCK_COMP_MASSIVE_NEWS_DISPLAY_AUTHORIZED") != "true":
+        return _feed(name, "unavailable", "display_permission_missing")
+    if not os.getenv("STOCK_COMP_MASSIVE_API_KEY", "").strip():
+        return _feed(name, "unavailable", "missing_news_configuration")
+    rows, provider = await load_news(ticker, cutoff, issuer_only=True)
+    if provider["status"] != "ok":
+        return _feed(name, "unavailable", "news_provider_unavailable")
+    items = []
+    for row in rows:
+        at = _stamp(row["published_at"])
+        # The shared adapter normalizes date-only news to midnight UTC. Preserve
+        # only the known day when the upstream clock precision is ambiguous.
+        published = at.date().isoformat() if at.time() == datetime.min.time() else at.isoformat()
+        items.append({key: row[key] for key in ("id", "title", "source", "url")} |
+                     {"kind": "ticker_news", "published_at": published})
+    return _feed(name, "ok", "ticker_articles" if items else "no_dated_articles", items)
+
+
+_house_lock = threading.Lock()
+_house_cache = {}
+
+
+async def _house_index(ticker, cutoff):
+    """Only archive response headers. No report bodies, person names or ticker lookups."""
+    name = "House annual index"
+    if not ticker or os.getenv("STOCK_COMP_HOUSE_INDEX_METADATA_ENABLED") != "true":
+        return _feed(name, "unavailable", "house_index_disabled")
+    # A current HTTP HEAD cannot establish historical archive availability.
+    if abs((datetime.now(timezone.utc) - cutoff).total_seconds()) > 60:
+        return _feed(name, "unavailable", "current_index_only")
+    year = cutoff.astimezone(ZoneInfo("America/New_York")).year
+    if not _house_lock.acquire(blocking=False):
+        return _feed(name, "unavailable", "index_busy")
+    try:
+        cached = _house_cache.get(year)
+        if cached and time.monotonic() < cached[0]:
+            return deepcopy(cached[1])
+        url = f"https://disclosures-clerk.house.gov/public_disc/financial-pdfs/{year}FD.zip"
+        try:
+            async with httpx.AsyncClient(timeout=3, trust_env=False, follow_redirects=False) as client:
+                response = await asyncio.wait_for(client.head(url), 4)
+            mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
+            if response.status_code != 200 or mime not in {"application/zip", "application/x-zip-compressed", "application/octet-stream"}:
+                result = _feed(name, "unavailable", "index_headers_unavailable")
+            else:
+                try:
+                    stamp = parsedate_to_datetime(response.headers.get("last-modified", ""))
+                    modified = stamp.astimezone(timezone.utc).isoformat() if stamp.tzinfo and stamp <= cutoff else None
+                except (ValueError, TypeError, OverflowError):
+                    modified = None
+                result = _feed(name, "ok", "index_headers_only")
+                result[0].update(index_year=year, index_updated_at=modified)
+        except (TimeoutError, httpx.HTTPError):
+            result = _feed(name, "unavailable", "index_headers_unavailable")
+        _house_cache.clear()
+        ttl = SUCCESS_TTL if result[0]["status"] == "ok" else FAILURE_TTL
+        _house_cache[year] = (time.monotonic() + ttl, deepcopy(result))
+        return result
+    finally:
+        _house_lock.release()
+
+
+async def get_external_research(ticker, now=None):
+    """Keep items filing-only for existing opinion callers. New feeds are additive."""
+    cutoff = now if now is not None else datetime.now(timezone.utc)
+    if not isinstance(cutoff, datetime) or cutoff.tzinfo is None or cutoff.utcoffset() is None:
+        raise ValueError("now must be a timezone-aware datetime")
+    cutoff = cutoff.astimezone(timezone.utc)
+    symbol = _symbol(ticker)
+    report, issuer, calendar, news, house = await asyncio.gather(
+        _filing_report(symbol, cutoff), _issuer_calendar(symbol, cutoff),
+        _licensed_calendar(symbol, cutoff), _company_news(symbol, cutoff), _house_index(symbol, cutoff))
+    report["supplemental_items"] = []
+    for provider, items in (issuer, calendar, news, house):
+        report["providers"].append(provider)
+        report["supplemental_items"].extend(items)
+    report["providers"].append({"name": "Congressional disclosures", "status": "unavailable",
+                                "reason": "official_directory_only"})
+    return report

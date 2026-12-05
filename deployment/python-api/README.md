@@ -8,6 +8,17 @@ including checkpoint `fe076b1`. Those are historical observations; live status
 was not checked for this 2026-10-23 documentation update. No build, deployment,
 account write, or benchmark was performed for this update.
 
+## Activity history rollout
+
+The Sites Worker and Python API each read the private runtime setting
+`STOCK_COMP_ACTIVITY_HISTORY_ENABLED`. Leave it unset when releasing the UI
+against the v53 schema. Both writers then accept editor, import and reset
+submissions using the six-argument snapshot RPC. The journal uses the legacy
+20-plan history read. After applying `20261205100000_activity_history.sql` and
+refreshing the PostgREST schema cache, set the value to `true` in each updated
+runtime to forward the specific snapshot cause and enable journal pagination.
+Changing this setting affects future requests. Past causes are never inferred.
+
 ## Safe build context
 
 Run a future build from the **repository root**, using Docker with support for
@@ -92,6 +103,24 @@ RPC must already be provisioned and compatible. Applying migrations or
 importing account data is a separate operation. The Sites client still needs
 the resulting API URL; this package does not change client configuration or
 existing env files/keys.
+
+## Optional company research sources
+
+The signed-in company research screen reads `GET /v1/research/company/{ticker}`.
+Configure the sources on the Python host. The Sites gateway forwards the request to its configured compute origin.
+An older backend can return filings and its own provider statuses without the supplemental calendar or news fields.
+
+| Source | Operator setup and data displayed |
+| --- | --- |
+| SEC EDGAR | Set `STOCK_COMP_SEC_USER_AGENT` to the application or organization name and a monitored contact email. The service resolves the ticker to a CIK and requests recent submissions. [EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) · [SEC fair-access guidance](https://www.sec.gov/about/developer-resources) |
+| NVIDIA earnings calls | The NVDA adapter can read dated call announcements from the public newsroom RSS feed without a key. An empty check means the recent feed contained no matching upcoming notice. [NVIDIA RSS subscriptions](https://investor.nvidia.com/investor-resources/rss/default.aspx) |
+| Alpha Vantage earnings estimates | If your terms permit display to this app’s audience, supply a read-only `.csv` on the Python host, set `STOCK_COMP_EARNINGS_CALENDAR_CSV` to its path and set `STOCK_COMP_EARNINGS_CALENDAR_DISPLAY_AUTHORIZED=true`. Use a current earnings-calendar export with `symbol` and `reportDate` (YYYY-MM-DD). The reader accepts up to 2,000,000 bytes and a file modification time within the last seven days. It displays provider estimates with publication time unavailable. The application reads the file locally. [Earnings Calendar documentation](https://www.alphavantage.co/documentation/#earnings-calendar) · [Alpha Vantage terms](https://www.alphavantage.co/terms_of_service/) |
+| Massive ticker news | Verify that your entitlement permits display to this audience. Then supply the existing `STOCK_COMP_MASSIVE_API_KEY` as a server secret and set both `STOCK_COMP_MASSIVE_NEWS_ENABLED=true` and `STOCK_COMP_MASSIVE_NEWS_DISPLAY_AUTHORIZED=true`. This screen uses dated, single-ticker articles from the seven-day sample. Its TXT and JSON research downloads exclude these articles and Alpha Vantage calendar estimates. [News endpoint and access](https://massive.com/docs/rest/stocks/news) · [Massive data terms](https://massive.com/terms/market_data_terms.pdf) |
+| Congressional disclosure directories | Set `STOCK_COMP_HOUSE_INDEX_METADATA_ENABLED=true` to check the current House annual archive with an HTTP `HEAD` request. It reports availability and the modification time when supplied. Individual reports are accessed through the official directories, subject to use restrictions and the Senate’s personal acknowledgement. [House Clerk](https://disclosures-clerk.house.gov/FinancialDisclosure) · [Senate eFD](https://efdsearch.senate.gov/search/home/) · [5 U.S.C. § 13107(c)](https://uscode.house.gov/us/usc/t5/s13107/) |
+
+Broker reconciliation runs entirely in the browser and needs no operator configuration.
+Users select a single-account positions CSV with `Symbol,Quantity` and optional `As_Of` (YYYY-MM-DD),
+enter the paper quantity, and can download a comparison for the selected ticker.
 
 ## Optional ticker explanations
 

@@ -40,12 +40,100 @@ test("research and journal forward only authenticated read-only allowlisted path
   }
 });
 
+test("journal forwards a scoped continuation and rejects malformed cursors before compute", async () => {
+  const {api,calls} = harness(() => ({}));
+  const configured = {...env, STOCK_COMP_PYTHON_API_URL:"https://engine.onrender.com"};
+  const query = "?cursor=" + planId + "%3A49";
+  const req = request("recommendation-journal" + query + "&unexpected=ignored");
+  req.headers.set("X-Portfolio-Id", accountId);
+  await api(req,configured);
+  assert.equal(calls.at(-1).url, "https://engine.onrender.com/v1/recommendation-journal" + query);
+  assert.equal(calls.at(-1).headers["X-Portfolio-Id"], accountId);
+  await assert.rejects(api(request("recommendation-journal?cursor=bad"),configured), e => e.status === 422);
+  assert.equal(calls.filter(call=>call.url.includes("engine.onrender.com")).length,1);
+});
+
+test("snapshot update forwards declared intent only from the supported editor operations", async () => {
+  for (const cause of ["EDITOR_SAVE","PORTFOLIO_RESET","CSV_IMPORT","PAPER_FILL"]) {
+    const {api,calls} = harness(url => url.endsWith("update_competition_account_snapshot") ? accountId : snapshot());
+    const req = request("accounts/current","PUT",{name:"Paper",starting_capital:1000,cash:1000,
+      positions:[],snapshot_as_of:"2025-01-01T12:00:00Z",expected_portfolio_version:1,snapshot_cause:cause});
+    req.headers.set("X-Portfolio-Id",accountId);
+    if (cause === "PAPER_FILL") {
+      await assert.rejects(api(req,env),e=>e.status===422);
+      assert.equal(calls.length,1);
+    } else {
+      await api(req,{...env, STOCK_COMP_ACTIVITY_HISTORY_ENABLED:"true"});
+      const write = calls.find(call=>call.url.endsWith("update_competition_account_snapshot"));
+      assert.equal(JSON.parse(write.body).p_snapshot_cause,cause);
+      assert.equal(write.headers["X-Portfolio-Id"],accountId);
+    }
+  }
+});
+
+test("default runtime submits new editor and reset requests once using the v53 signature", async () => {
+  const legacyKeys = ["p_cash", "p_expected_portfolio_version", "p_name", "p_positions", "p_snapshot_as_of", "p_starting_capital"];
+  for (const cause of ["EDITOR_SAVE", "CSV_IMPORT", "PORTFOLIO_RESET"]) {
+    const {api, calls} = harness((url, options) => {
+      if (url.endsWith("get_current_account_snapshot")) return snapshot();
+      assert.ok(url.endsWith("update_competition_account_snapshot"));
+      assert.deepEqual(Object.keys(JSON.parse(options.body)).sort(), legacyKeys);
+      assert.equal(options.headers["X-Portfolio-Id"], accountId);
+      return accountId;
+    });
+    const body = {name:"Paper", starting_capital:1000, cash:900, snapshot_as_of:"2025-01-01T12:00:00Z",
+      positions:cause === "PORTFOLIO_RESET" ? [] : [{ticker:"AAPL", side:"LONG", quantity:1, average_price:100}],
+      expected_portfolio_version:4, snapshot_cause:cause, STOCK_COMP_ACTIVITY_HISTORY_ENABLED:"true"};
+    const req = request("accounts/current", "PUT", body);
+    req.headers.set("X-Portfolio-Id", accountId);
+    req.headers.set("STOCK_COMP_ACTIVITY_HISTORY_ENABLED", "true");
+    await api(req, env);
+    assert.equal(calls.length, 3);
+    const sent = JSON.parse(calls[1].body);
+    assert.equal(sent.p_expected_portfolio_version, 4);
+    assert.equal(sent.p_positions.length, body.positions.length);
+    assert.equal(JSON.parse(calls[2].body).p_account_id, accountId);
+  }
+});
+
+test("ambiguous writes, missing signatures and failed reloads never redispatch an update", async () => {
+  for (const failure of ["timeout", "signature", "reload"]) {
+    let writes = 0;
+    const {api} = harness(url => {
+      if (url.endsWith("update_competition_account_snapshot")) {
+        writes++;
+        if (failure === "timeout") throw new DOMException("Timed out", "TimeoutError");
+        if (failure === "signature") return Response.json({code:"PGRST202"}, {status:404});
+        return accountId;
+      }
+      return Response.json({}, {status:500});
+    });
+    const req = request("accounts/current", "PUT", {name:"Paper", starting_capital:1000, cash:1000,
+      positions:[], snapshot_as_of:"2025-01-01T12:00:00Z", expected_portfolio_version:1, snapshot_cause:"PORTFOLIO_RESET"});
+    await assert.rejects(api(req, {...env, STOCK_COMP_ACTIVITY_HISTORY_ENABLED:"true"}), e => e.status >= 500);
+    assert.equal(writes, 1);
+  }
+});
+
 test("research refuses arbitrary destinations and malformed tickers", async () => {
   for (const path of ["research/company/https%3A%2F%2Fevil.example", "research/company/AAPL/extra", "research/company/TOOLONGTICKER"]) {
     const { api, calls } = harness();
     await assert.rejects(api(request(path), { ...env, STOCK_COMP_PYTHON_API_URL: "https://engine.onrender.com" }), e => e.status === 404);
     assert.equal(calls.length, 1);
   }
+});
+test("company research returns the provider evidence and availability supplied by Python", async () => {
+  const report = {ticker:"AAPL", items:[], supplemental_items:[{
+    kind:"ticker_news", title:"Fixture issuer report", published_at:"2026-12-01",
+  }], providers:[{name:"massive", status:"ok"}, {name:"House annual index", status:"unavailable"}]};
+  const {api, calls} = harness(() => report);
+  const req = request("research/company/AAPL?provider=untrusted");
+  req.headers.set("Cookie", "site-session");
+  const result = await api(req, {...env, STOCK_COMP_PYTHON_API_URL:"https://compute.example.test"});
+  assert.deepEqual(result, report);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "https://compute.example.test/v1/research/company/AAPL");
+  assert.deepEqual(calls[1].headers, {Authorization:"Bearer user-token", "Content-Type":"application/json"});
 });
 test("native fetch retains its global receiver in Worker runtimes", async () => {
   const original = globalThis.fetch;
@@ -185,10 +273,48 @@ test("saved settings compare timestamp and bind ownership to verified user", asy
 test("export contains full cloud table coverage and excludes user identifiers", async () => {
   const { api } = harness(() => [{ id: "row", user_id: userId }]);
   const result = await api(request("account-export"), env);
-  assert.equal(Object.keys(result.tables).length, 11);
+  assert.deepEqual(result.absent_tables, []);
+  assert.equal(Object.keys(result.tables).length, 14);
+  for (const name of ["holding_watch_settings", "holding_watch_alerts", "holding_watch_checks"]) assert.equal(result.counts[name], 1);
   assert.equal(result.counts.planning_profiles, 1);
   assert.equal("user_id" in result.tables.positions[0], false);
 });
+test("v53 exports preserve legacy watch settings and identify only proven missing tables", async () => {
+  const name = "holding_watch_checks";
+  const missing = {code:"PGRST205", message:`Could not find the table 'public.${name}' in the schema cache`};
+  for (const [table, error, status, enabled, late, expected] of [
+    [name, missing, 404, false, false, 200],
+    [name, {code:"42P01", message:`relation "public.${name}" does not exist`}, 404, false, false, 200],
+    [name, missing, 404, true, false, 503], [name, missing, 404, false, true, 503],
+    [name, {...missing, message:"another relation is missing"}, 404, false, false, 503],
+    ["plans", {code:"42P01", message:'relation "public.plans" does not exist'}, 404, false, false, 503],
+    [name, missing, 403, false, false, 401], [name, missing, 500, false, false, 502],
+    [name, {}, 200, false, false, 502],
+  ]) {
+    const {api} = harness(target => {
+      const url = new URL(target);
+      const relation = url.pathname.split("/").at(-1);
+      if (relation === table) {
+        if (late && url.searchParams.get("offset") === "0") return Array.from({length:500}, (_, id) => ({id}));
+        return Response.json(error, {status});
+      }
+      if (relation === "holding_watch_settings") {
+        assert.equal(url.searchParams.get("order"), "user_id.asc");
+        return [{user_id:userId, enabled:true}];
+      }
+      return [];
+    });
+    const run = api(request("account-export"), {...env, STOCK_COMP_HOLDING_WATCH_UI_ENABLED:String(enabled)});
+    if (expected === 200) {
+      const exportData = await run;
+      assert.deepEqual(exportData.absent_tables, [name]);
+      assert.deepEqual(exportData.tables.holding_watch_settings, [{enabled:true}]);
+    } else {
+      await assert.rejects(run, e => e.status === expected);
+    }
+  }
+});
+
 test("upstream failures, redirects and invalid JSON never turn into successes", async () => {
   const { api } = harness(() => new Response("secret-error-data", { status: 500 }));
   await assert.rejects(api(request("snapshot"), env), e => e instanceof ApiError && e.status === 502 && !e.message.includes("secret-error-data"));

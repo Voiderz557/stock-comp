@@ -11,6 +11,7 @@ const EXPORT_TABLES = {
   profiles: "user_id", competition_accounts: "id", positions: "id", plans: "id",
   recommendations: "id", recommendation_events: "id", paper_actions: "id",
   portfolio_snapshots: "id", import_jobs: "id", audit_events: "id", planning_profiles: "id",
+  holding_watch_settings: "user_id", holding_watch_checks: "account_id", holding_watch_alerts: "id",
 };
 
 function httpsOrigin(raw, label) {
@@ -37,6 +38,7 @@ export function publicConfig(env) {
   return {
     supabase_url: url, supabase_publishable_key: publicKey,
     storage_configured: Boolean(url && publicKey), compute_configured: compute,
+    holding_watch_available: Boolean(url && publicKey && compute && env.STOCK_COMP_HOLDING_WATCH_UI_ENABLED === "true"),
     compute_message: compute ? "" : "Daily scanning and automatic stop guidance are waiting for the strategy service setup. Saved accounts and history remain available.",
     demo_mode: false,
   };
@@ -118,13 +120,17 @@ export function visibleSnapshot(snapshot) {
   return result;
 }
 
-function accountPayload(body, update) {
+function accountPayload(body, update, activityHistoryEnabled = false) {
   const result = {
     p_name: text(body.name, "Account name", 120),
     p_starting_capital: number(body.starting_capital, "Starting capital"),
     p_cash: number(body.cash, "Cash"), p_snapshot_as_of: date(body.snapshot_as_of),
   };
   if (!update) return result;
+  if (body.snapshot_cause != null) {
+    const cause = enumValue(body.snapshot_cause, ["EDITOR_SAVE", "CSV_IMPORT", "PORTFOLIO_RESET"], "Snapshot cause");
+    if (activityHistoryEnabled) result.p_snapshot_cause = cause;
+  }
   result.p_expected_portfolio_version = number(body.expected_portfolio_version, "Portfolio version", 1, Number.MAX_SAFE_INTEGER, true);
   if (!Array.isArray(body.positions) || body.positions.length > 200) throw new ApiError(422, "At most 200 holdings are supported.");
   const seen = new Set();
@@ -173,6 +179,7 @@ function profilePayload(body, strategyNames) {
 export function createApi({ fetcher = (...args) => globalThis.fetch(...args), strategyNames = [], now = () => Date.now() } = {}) {
   const limits = new Map();
   return async function api(request, env) {
+    const receivedAt = now();
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/api/, "");
     if (path === "/v1/config" && request.method === "GET") return publicConfig(env);
@@ -181,7 +188,8 @@ export function createApi({ fetcher = (...args) => globalThis.fetch(...args), st
     if (!config.storage_configured) throw new ApiError(503, "Account storage is not configured.");
     const authorization = request.headers.get("authorization") || "";
     if (!/^Bearer \S{1,8192}$/i.test(authorization)) throw new ApiError(401, "Sign in to access your account.");
-    async function upstream(target, options = {}, timeout = 10000) {
+    const selectedPortfolio = request.headers.has("X-Portfolio-Id") ? uuid(request.headers.get("X-Portfolio-Id")).toLowerCase() : null;
+    async function upstream(target, options = {}, timeout = 10000, optionalTable = null) {
       let response;
       try {
         response = await fetcher(target, { ...options, redirect: "manual", signal: AbortSignal.timeout(timeout) });
@@ -190,6 +198,10 @@ export function createApi({ fetcher = (...args) => globalThis.fetch(...args), st
         if (response.status >= 300 && response.status < 400) throw new ApiError(502, "Account storage returned an unexpected redirect.");
         const value = await serviceJson(response);
         if (!response.ok) {
+          if (optionalTable && response.status === 404 && (
+            (value?.code === "PGRST205" && value.message === `Could not find the table 'public.${optionalTable}' in the schema cache`) ||
+            (value?.code === "42P01" && value.message === `relation "public.${optionalTable}" does not exist`)
+          )) return undefined;
           if (response.status === 401 || response.status === 403) throw new ApiError(401, "Your session expired or access was denied. Please sign in again.");
           if (value?.code === "40001") throw new ApiError(409, "Your portfolio or plan changed. Refresh before trying again.");
           if (response.status === 404 || ["PGRST202", "42883"].includes(value?.code)) throw new ApiError(503, "Account storage needs the latest application migrations.");
@@ -216,8 +228,9 @@ export function createApi({ fetcher = (...args) => globalThis.fetch(...args), st
       }
     }
     const headers = { apikey: config.supabase_publishable_key, Authorization: authorization, "Content-Type": "application/json" };
+    if (selectedPortfolio) headers["X-Portfolio-Id"] = selectedPortfolio;
     const user = await upstream(`${config.supabase_url}/auth/v1/user`, { headers });
-    if (!UUID.test(user?.id || "")) throw new ApiError(401, "The session identity is invalid.");
+    if (typeof user?.id !== "string" || !UUID.test(user.id)) throw new ApiError(401, "The session identity is invalid.");
     const write = !["GET", "HEAD"].includes(request.method);
     const rateKey = `${user.id}/${write ? "write" : "read"}`;
     const minute = Math.floor(now() / 60000);
@@ -232,15 +245,18 @@ export function createApi({ fetcher = (...args) => globalThis.fetch(...args), st
       if (result === null) throw new ApiError(404, "Set up your competition account to continue.");
       return visibleSnapshot(result);
     }
-    async function table(name, query = {}, options = {}) {
+    async function table(name, query = {}, options = {}, allowAbsentTable = false) {
       const target = new URL(`${config.supabase_url}/rest/v1/${name}`);
       for (const [key, value] of Object.entries(query)) target.searchParams.set(key, String(value));
-      return upstream(target, { ...options, headers: { ...headers, Prefer: "return=representation" } });
+      return upstream(target, { ...options, headers: { ...headers, Prefer: "return=representation" } }, 10000, allowAbsentTable ? name : null);
     }
     if (path === "/v1/snapshot" && request.method === "GET") return snapshot(url.searchParams.has("account_id") ? uuid(url.searchParams.get("account_id")) : null);
     if (path === "/v1/strategies" && request.method === "GET") return { strategies: strategyNames };
     if (path === "/v1/accounts" && request.method === "POST") return snapshot(uuid(await rpc("create_or_get_competition_account", accountPayload(await input(request), false))));
-    if (path === "/v1/accounts/current" && request.method === "PUT") return snapshot(uuid(await rpc("update_competition_account_snapshot", accountPayload(await input(request), true))));
+    if (path === "/v1/accounts/current" && request.method === "PUT") {
+      const payload = accountPayload(await input(request), true, env.STOCK_COMP_ACTIVITY_HISTORY_ENABLED === "true");
+      return snapshot(uuid(await rpc("update_competition_account_snapshot", payload)));
+    }
     if (path === "/v1/plans/history" && request.method === "GET") {
       const history = await rpc("get_account_plan_history", { p_limit: 20 });
       if (!Array.isArray(history)) throw new ApiError(502, "Plan history returned invalid data.");
@@ -293,11 +309,17 @@ export function createApi({ fetcher = (...args) => globalThis.fetch(...args), st
     }
     if (path === "/v1/account-export" && request.method === "GET") {
       const tables = {}; let requests = 0; let archiveBytes = 0;
+      const absentTables = [];
       for (const [name, order] of Object.entries(EXPORT_TABLES)) {
         const rows = [];
         while (true) {
           if (++requests > 40) throw new ApiError(413, "This account needs a server export. No partial archive was produced.");
-          const page = await table(name, { select: "*", order: `${order}.asc`, limit: 500, offset: rows.length });
+          const allowAbsent = env.STOCK_COMP_HOLDING_WATCH_UI_ENABLED !== "true" && name.startsWith("holding_watch_") && rows.length === 0;
+          const page = await table(name, { select: "*", order: `${order}.asc`, limit: 500, offset: rows.length }, {}, allowAbsent);
+          if (allowAbsent && page === undefined) {
+            absentTables.push(name);
+            break;
+          }
           if (!Array.isArray(page) || page.some(row => !row || typeof row !== "object" || Array.isArray(row))) throw new ApiError(502, "Account export returned invalid data.");
           const clean = page.map(({ user_id, ...row }) => row);
           archiveBytes += new TextEncoder().encode(JSON.stringify(clean)).length;
@@ -307,7 +329,66 @@ export function createApi({ fetcher = (...args) => globalThis.fetch(...args), st
         }
         tables[name] = rows;
       }
-      return { schema_version: 1, exported_at: new Date(now()).toISOString(), scope: "All rows visible to the signed-in user in the listed application tables.", consistency: "Read-only sequential export; concurrent account edits may span tables. No auth-provider profile or credential is included.", tables, counts: Object.fromEntries(Object.entries(tables).map(([key, rows]) => [key, rows.length])) };
+      return { schema_version: 1, exported_at: new Date(now()).toISOString(), scope: "All rows visible to the signed-in user in the listed application tables.", consistency: "Read-only sequential export; concurrent account edits may span tables. No auth-provider profile or credential is included.", tables, absent_tables: absentTables, counts: Object.fromEntries(Object.entries(tables).map(([key, rows]) => [key, rows.length])) };
+    }
+    function isResearchLogin() {
+      return !user.is_anonymous && user.id !== "00000000-0000-0000-0000-000000000000" &&
+        [env.STOCK_COMP_ALPACA_USER_ID, env.STOCK_COMP_ALPACA_SECONDARY_USER_ID]
+          .some(id => typeof id === "string" && id.toLowerCase() === user.id.toLowerCase());
+    }
+    function explainAvailability() {
+      return !isResearchLogin() ? "access_denied"
+        : env.STOCK_COMP_NEWS_OPENAI_ENABLED !== "true" ? "ai_disabled"
+        : !config.compute_configured ? "compute_not_configured" : null;
+    }
+    const newsPath = path.match(/^\/v1\/research\/headlines\/([A-Z][A-Z0-9]{0,9}(?:[.-][A-Z0-9]{1,4})?)$/);
+    if (newsPath && request.method === "POST") {
+      const ticker = newsPath[1];
+      const unavailableReason = explainAvailability();
+      if (unavailableReason) return {status:"unavailable", reason:unavailableReason, assessment:null};
+      const body = await input(request);
+      if (body.action !== "explain" || !Object.hasOwn(body, "votes") ||
+          Object.keys(body).some(key => key !== "action" && key !== "votes")) {
+        throw new ApiError(422, "Choose Explain to request a cited assessment.");
+      }
+      const fields = body.votes;
+      let votes = null;
+      if (fields !== null) {
+        const signals = ["BUY", "SELL", "WAIT", "AVOID"];
+        if (!fields || typeof fields !== "object" || Array.isArray(fields) ||
+            Object.keys(fields).some(key => key !== "as_of" && !signals.includes(key))) throw new ApiError(422, "Only technical votes are accepted.");
+        const asOf = fields.as_of ?? null;
+        if (asOf !== null && (typeof asOf !== "string" || !/^\d{4}-\d\d-\d\d$/.test(asOf) ||
+            !Number.isFinite(Date.parse(asOf)) || new Date(asOf).toISOString().slice(0,10) !== asOf ||
+            Date.parse(asOf) > now())) throw new ApiError(422, "Invalid signal date.");
+        votes = {as_of: asOf};
+        for (const signal of signals) votes[signal] = number(fields[signal], signal, 0, 20, true);
+      }
+      const remainingMs = 70_000 - Math.max(0, now() - receivedAt);
+      if (remainingMs <= 0) throw new ApiError(504, "The explanation request timed out.");
+      return compute("/v1/research/qualitative/" + ticker, remainingMs, null, JSON.stringify({action: "explain", votes}));
+    }
+    if (path === "/v1/holding-watch/scoped" && ["GET", "PUT"].includes(request.method)) {
+      if (!config.holding_watch_available) throw new ApiError(503, "Holding alerts are unavailable on this site.");
+      if (user.is_anonymous) throw new ApiError(403, "Sign in to manage holding alerts.");
+      if (!selectedPortfolio || url.search) throw new ApiError(422, "Choose a portfolio using the portfolio selector.");
+      let body;
+      if (request.method === "PUT") {
+        const prefs = await input(request);
+        const classes = ["sell_review","price_move","volume_surge","signal_change","data_gap","stale_plan","capacity"];
+        if (Object.keys(prefs).some(key => !["enabled","email_enabled","muted_classes"].includes(key)) ||
+            typeof prefs.enabled !== "boolean" || typeof prefs.email_enabled !== "boolean" || (prefs.email_enabled && !prefs.enabled) ||
+            (prefs.muted_classes !== undefined && (!Array.isArray(prefs.muted_classes) || prefs.muted_classes.length > classes.length ||
+              !prefs.muted_classes.every(kind => classes.includes(kind))))) throw new ApiError(422, "Invalid holding alert preferences.");
+        if (prefs.email_enabled && (!user.email_confirmed_at || !user.email)) throw new ApiError(403, "Verify your sign-in email before enabling delivery.");
+        body = JSON.stringify(prefs);
+      }
+      if (await rpc("selected_portfolio_id", {}) !== selectedPortfolio) throw new ApiError(403, "The selected portfolio is unavailable.");
+      const watch = await compute(path, 45000, selectedPortfolio, body);
+      if (watch?.account_id !== selectedPortfolio || typeof watch.settings?.enabled !== "boolean" ||
+          typeof watch.settings?.email_enabled !== "boolean" || !Array.isArray(watch.settings.muted_classes) ||
+          !Array.isArray(watch.alerts) || typeof watch.health !== "string") throw new ApiError(503, "Scoped holding alerts are unavailable.");
+      return {...watch, research_enabled: watch.research_enabled === true && explainAvailability() === null};
     }
     const computeRoutes = new Map([
       ["POST /v1/plan-jobs", 55000],
@@ -323,13 +404,22 @@ export function createApi({ fetcher = (...args) => globalThis.fetch(...args), st
         ? 25000 : computeRoutes.get(`${request.method} ${path}`);
     if (timeout) {
       if (!config.compute_configured) throw new ApiError(503, config.compute_message);
-      const target = `${httpsOrigin(env.STOCK_COMP_PYTHON_API_URL, "Strategy service")}${path}`;
       const body = request.method === "GET" ? undefined : JSON.stringify(await input(request));
-      // Send only the verified user's token. No Site identity header, cookie,
-      // browser Origin, service-role key, or arbitrary destination is forwarded.
+      const cursor = path === "/v1/recommendation-journal" ? url.searchParams.get("cursor") : null;
+      if (cursor !== null && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?::[1-9][0-9]{0,8})?$/i.test(cursor)) {
+        throw new ApiError(422, "Invalid journal cursor.");
+      }
+      return compute(cursor === null ? path : path + "?cursor=" + encodeURIComponent(cursor), timeout, selectedPortfolio, body);
+    }
+    throw new ApiError(404, "This application endpoint is unavailable.");
+
+    async function compute(computePath, timeout, portfolioId, body) {
+      const target = `${httpsOrigin(env.STOCK_COMP_PYTHON_API_URL, "Strategy service")}${computePath}`;
+      // Scope portfolio requests with the verified caller's token and selected ID.
+      // Research explanations need only the caller's token.
       let response, value;
       try {
-        response = await fetcher(target, { method: request.method, headers: { Authorization: authorization, "Content-Type": "application/json" }, body, redirect: "manual", signal: AbortSignal.timeout(timeout) });
+        response = await fetcher(target, { method: request.method, headers: { Authorization: authorization, "Content-Type": "application/json", ...(portfolioId ? {"X-Portfolio-Id": portfolioId} : {}) }, body, redirect: "manual", signal: AbortSignal.timeout(timeout) });
         if (response.status >= 300 && response.status < 400) throw new ApiError(502, "The strategy service returned an unexpected redirect.");
         value = await serviceJson(response);
       } catch (error) {
@@ -343,6 +433,5 @@ export function createApi({ fetcher = (...args) => globalThis.fetch(...args), st
       }
       return value;
     }
-    throw new ApiError(404, "This application endpoint is unavailable.");
   };
 }

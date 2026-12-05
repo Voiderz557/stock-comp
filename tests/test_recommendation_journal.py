@@ -168,7 +168,7 @@ def test_fetch_request_is_bounded_keeps_deferred_rows_and_accepts_loader_shape()
     rows = history()
     rows[0]["recommendations"].append({"ticker": "ZZZ", "status": "DISMISSED"})
     result = journal.build_recommendation_journal(rows, max_symbols=2)
-    assert result["fetch_request"] == {"tickers": ["SPY", "AAA"], "start_date": "2026-01-06", "end_date": "2026-10-23"}
+    assert result["fetch_request"] == {"tickers": ["SPY", "AAA"], "start_date": "2026-01-06", "end_date": "2026-04-02"}
     assert result["deferred_symbols"] == ["ZZZ"]
     assert len(result["entries"]) == 2
     assert result["entries"][1]["outcomes"][0]["null_reason"] == "symbol_limit"
@@ -182,6 +182,23 @@ def test_timezone_daily_labels_remain_exact_dates():
     for frame in frames.values():
         frame.index = frame.index.tz_localize("UTC")
     assert first(journal.build_recommendation_journal(history(), frames, "2026-01-13"))["status"] == "complete"
+
+
+def test_spy_survives_missing_stock_and_immature_plans_do_not_consume_symbol_slots():
+    rows = history()
+    rows[0]["recommendations"] = [{"ticker": "XYZ"}, {"ticker": None}, {"ticker": "ZZZ"}]
+    rows += history(generated_at="2026-10-22T22:00:00Z", market_as_of="2026-10-22")
+    frames = prices()
+    frames["XYZ"] = frames["AAA"]
+    result = journal.build_recommendation_journal(rows, frames, max_symbols=2)
+    assert result["fetch_request"]["tickers"] == ["SPY", "XYZ"]
+    complete, invalid, deferred, immature = [entry["outcomes"][0] for entry in result["entries"]]
+    assert complete["status"] == "complete"
+    for missing, reason in [(invalid, "invalid_ticker"), (deferred, "symbol_limit")]:
+        assert missing["spy_return"] == complete["spy_return"]
+        assert missing["stock_null_reason"] == reason
+        assert missing["excess_return"] is None
+    assert immature["status"] == "maturing"
 
 
 def test_recorded_signal_price_and_later_quotes_cannot_replace_missing_reference():

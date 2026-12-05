@@ -28,6 +28,11 @@ def cloud_repository_configured() -> bool:
     )
 
 
+def activity_history_enabled() -> bool:
+    """Enable the migrated RPC signatures only after the schema cache is ready."""
+    return os.getenv("STOCK_COMP_ACTIVITY_HISTORY_ENABLED") == "true"
+
+
 def trusted_plan_storage_configured() -> bool:
     return cloud_repository_configured() and bool(
         (os.getenv("STOCK_COMP_SUPABASE_SECRET_KEY") or "").strip()
@@ -132,6 +137,7 @@ async def update_competition_account_snapshot(
     snapshot_as_of: str,
     positions: list[dict],
     expected_portfolio_version: int,
+    snapshot_cause: str | None = None,
 ) -> dict:
     account_id = await _call_rpc(
         access_token,
@@ -142,6 +148,7 @@ async def update_competition_account_snapshot(
             "p_cash": cash,
             "p_snapshot_as_of": snapshot_as_of,
             "p_positions": positions,
+            **({"p_snapshot_cause": snapshot_cause} if snapshot_cause and activity_history_enabled() else {}),
             "p_expected_portfolio_version": expected_portfolio_version,
         },
     )

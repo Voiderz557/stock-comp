@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from uuid import UUID
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from api.auth import require_principal
@@ -220,6 +223,7 @@ def test_account_update_normalizes_holdings_and_forwards_snapshot(monkeypatch):
         "name": "  Main  account ", "starting_capital": 100000, "cash": 80000,
         "snapshot_as_of": "2026-09-29T12:00:00Z",
         "expected_portfolio_version": 4,
+        "snapshot_cause": "CSV_IMPORT",
         "positions": [{"ticker": "aapl", "side": "long", "quantity": 10, "average_price": 200}],
     })
 
@@ -229,6 +233,63 @@ def test_account_update_normalizes_holdings_and_forwards_snapshot(monkeypatch):
     assert captured["positions"][0]["ticker"] == "AAPL"
     assert captured["positions"][0]["side"] == "LONG"
     assert captured["expected_portfolio_version"] == 4
+    assert captured["snapshot_cause"] == "CSV_IMPORT"
+
+
+@pytest.mark.parametrize("cause", ["EDITOR_SAVE", "PORTFOLIO_RESET"])
+@pytest.mark.parametrize("capability", [None, "false", "true"])
+def test_editor_writes_to_configured_storage_signature_once(monkeypatch, cause, capability):
+    from api import cloud_repository
+
+    account_id = str(UUID(int=1))
+    monkeypatch.setenv("STOCK_COMP_SUPABASE_URL", "https://storage.example")
+    monkeypatch.setenv("STOCK_COMP_SUPABASE_PUBLISHABLE_KEY", "test-key")
+    monkeypatch.delenv("STOCK_COMP_ACTIVITY_HISTORY_ENABLED", raising=False)
+    if capability is not None:
+        monkeypatch.setenv("STOCK_COMP_ACTIVITY_HISTORY_ENABLED", capability)
+    calls = []
+    failure = None
+    positions = [] if cause == "PORTFOLIO_RESET" else [
+        {"ticker": "AAPL", "side": "LONG", "quantity": 1, "average_price": 100, "exact_cost_basis": None}
+    ]
+
+    def storage(request):
+        import json
+        assert request.headers["Authorization"] == "Bearer verified-token"
+        assert request.headers["X-Portfolio-Id"] == account_id
+        args = json.loads(request.content)
+        rpc = request.url.path.rsplit("/", 1)[1]
+        calls.append(rpc)
+        if rpc == "get_current_account_snapshot":
+            assert args == {"p_account_id": account_id}
+            return httpx.Response(200, json=demo_snapshot())
+        assert rpc == "update_competition_account_snapshot"
+        expected = {"p_name": "Paper", "p_starting_capital": 1000, "p_cash": 1000,
+                    "p_snapshot_as_of": "2026-12-01T12:00:00+00:00", "p_positions": positions,
+                    "p_expected_portfolio_version": 3}
+        if capability == "true":
+            expected["p_snapshot_cause"] = cause
+        assert args == expected
+        if failure == "timeout":
+            raise httpx.ReadTimeout("write response lost")
+        return httpx.Response(200, json=account_id)
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(cloud_repository.httpx, "AsyncClient",
+                        lambda **kw: async_client(transport=httpx.MockTransport(storage), **kw))
+    application = create_app()
+    application.dependency_overrides[require_principal] = lambda: type(
+        "Principal", (), {"is_demo": False, "access_token": "verified-token"})()
+    client = TestClient(application)
+    body = {"name": "Paper", "starting_capital": 1000, "cash": 1000, "snapshot_as_of": "2026-12-01T12:00:00Z",
+            "positions": positions, "snapshot_cause": cause, "expected_portfolio_version": 3}
+    headers = {"X-Portfolio-Id": account_id, "STOCK_COMP_ACTIVITY_HISTORY_ENABLED": "true"}
+    assert client.put("/v1/accounts/current", json=body, headers=headers).status_code == 200
+    assert calls == ["update_competition_account_snapshot", "get_current_account_snapshot"]
+    calls.clear()
+    failure = "timeout"
+    assert client.put("/v1/accounts/current", json=body, headers=headers).status_code == 504
+    assert calls == ["update_competition_account_snapshot"]
 
 
 def test_account_update_rejects_duplicate_holdings(monkeypatch):

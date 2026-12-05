@@ -1,0 +1,44 @@
+name: Advisory holding reviews
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Check setup reads watcher storage. Review processes opted-in portfolios.
+        type: choice
+        options: [check-setup, review]
+        default: check-setup
+  schedule:
+    - cron: '17 22 * * 1-5'
+permissions:
+  contents: read
+concurrency:
+  group: holding-watch
+  cancel-in-progress: false
+jobs:
+  review:
+    # Explicit setup gate: no spending upgrade or live activation on commit.
+    if: vars.HOLDING_WATCH_ENABLED == 'true' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'check-setup')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r deployment/python-api/requirements.txt
+      - name: Check watcher schema and opt-in availability
+        run: python -m monitoring.run --check-setup
+        env:
+          STOCK_COMP_SUPABASE_URL: ${{ secrets.STOCK_COMP_SUPABASE_URL }}
+          STOCK_COMP_SUPABASE_SECRET_KEY: ${{ secrets.STOCK_COMP_SUPABASE_SECRET_KEY }}
+          STOCK_COMP_RESEND_API_KEY: ${{ secrets.STOCK_COMP_RESEND_API_KEY }}
+          STOCK_COMP_ALERT_FROM: ${{ vars.STOCK_COMP_ALERT_FROM }}
+      - name: Review opted-in holdings and process consented sell-review emails
+        if: vars.HOLDING_WATCH_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.mode == 'review')
+        run: python -m monitoring.run
+        env:
+          STOCK_COMP_HOLDING_WATCH_TRIGGER: ${{ github.event_name }}
+          STOCK_COMP_SUPABASE_URL: ${{ secrets.STOCK_COMP_SUPABASE_URL }}
+          STOCK_COMP_SUPABASE_SECRET_KEY: ${{ secrets.STOCK_COMP_SUPABASE_SECRET_KEY }}
+          STOCK_COMP_RESEND_API_KEY: ${{ secrets.STOCK_COMP_RESEND_API_KEY }}
+          STOCK_COMP_ALERT_FROM: ${{ vars.STOCK_COMP_ALERT_FROM }}

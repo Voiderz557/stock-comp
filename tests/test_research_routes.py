@@ -2,7 +2,7 @@
 
 import asyncio
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import BoundedSemaphore, Event
 from concurrent.futures import ThreadPoolExecutor
 
@@ -21,6 +21,9 @@ ROUTES = ("/v1/research/company/AAPL", "/v1/recommendation-journal")
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
+    for flag in ("STOCK_COMP_MASSIVE_NEWS_ENABLED", "STOCK_COMP_EARNINGS_CALENDAR_DISPLAY_AUTHORIZED",
+                 "STOCK_COMP_HOUSE_INDEX_METADATA_ENABLED"):
+        monkeypatch.delenv(flag, raising=False)
     monkeypatch.delenv("STOCK_COMP_API_DEMO_MODE", raising=False)
     monkeypatch.delenv("STOCK_COMP_SEC_USER_AGENT", raising=False)
     monkeypatch.setenv("STOCK_COMP_SUPABASE_URL", "https://example.supabase.co")
@@ -39,6 +42,7 @@ def isolated(monkeypatch):
         monkeypatch.setattr(public_app, name, forbidden)
     monkeypatch.setattr("data.market_data.load_market_data", forbidden)
     monkeypatch.setattr(journal_service, "load_market_data", forbidden)
+    monkeypatch.setattr(journal_service, "_call_rpc", forbidden)
     monkeypatch.setattr(journal_service, "_LOAD_SLOT", BoundedSemaphore(1))
     monkeypatch.setattr(journal_service, "PRICE_LOAD_TIMEOUT_SECONDS", 1)
     monkeypatch.setattr(external_research.httpx, "AsyncClient", forbidden)
@@ -94,6 +98,19 @@ def test_company_uses_real_service_with_explicit_unavailable_configuration():
     assert "caller-token" not in response.text
 
 
+def test_authenticated_company_route_returns_permitted_calendar_metadata_without_portfolio_io(monkeypatch, tmp_path):
+    expected = (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat()
+    path = tmp_path / "calendar.csv"
+    path.write_text(f"symbol,reportDate\nAAPL,{expected}\n", encoding="utf-8")
+    monkeypatch.setenv("STOCK_COMP_EARNINGS_CALENDAR_CSV", str(path))
+    monkeypatch.setenv("STOCK_COMP_EARNINGS_CALENDAR_DISPLAY_AUTHORIZED", "true")
+    response = signed_in().get(ROUTES[0])
+    assert response.status_code == 200
+    event, = response.json()["supplemental_items"]
+    assert event["kind"] == "earnings_estimate" and event["event_date"] == expected
+    assert event["published_at"] is None and "caller-token" not in response.text
+
+
 def test_company_integration_normalizes_and_filters_provider_metadata(monkeypatch):
     calls = []
     async def provider(ticker, agent):
@@ -136,17 +153,23 @@ def test_company_route_deadline_cancels_provider(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["loaded", "partial", "unavailable", "busy", "timed_out"])
-def test_journal_real_wrapper_retains_saved_records_and_status(monkeypatch, mode):
+@pytest.mark.parametrize("paged", [False, True], ids=["v53", "migrated"])
+def test_journal_real_wrapper_retains_saved_records_and_status(monkeypatch, mode, paged):
+    monkeypatch.delenv("STOCK_COMP_ACTIVITY_HISTORY_ENABLED", raising=False)
+    if paged:
+        monkeypatch.setenv("STOCK_COMP_ACTIVITY_HISTORY_ENABLED", "true")
     history = [{"id": "saved-plan", "generated_at": "2026-01-05T22:00:00Z",
                 "market_as_of": "2026-01-05", "strategy": "original", "status": "REPLACED",
                 "recommendations": [{"ticker": "AAPL", "action": "BUY", "status": "DISMISSED",
                                      "score": 12, "rank": 1, "reason": "saved reason"}]}]
     original = deepcopy(history)
     tokens = []
-    async def load(token):
+    async def load(token, rpc, args):
+        assert rpc == "get_account_plan_history"
+        assert args == ({"p_limit": 6, "p_start_plan_id": None} if paged else {"p_limit": 20})
         tokens.append(token)
         return history
-    monkeypatch.setattr(public_app, "load_plan_history", load)
+    monkeypatch.setattr(journal_service, "_call_rpc", load)
     calls = []
     release = Event()
     def prices(tickers, start, end, **kwargs):
@@ -168,6 +191,9 @@ def test_journal_real_wrapper_retains_saved_records_and_status(monkeypatch, mode
     if mode == "busy":
         journal_service._LOAD_SLOT.acquire()
     if mode == "timed_out":
+        # Exercise the async wait timeout here. The separate worker-deadline
+        # tests cover a thread that first gets scheduled after its deadline.
+        monkeypatch.setattr(journal_service, "monotonic", lambda: 100.0)
         monkeypatch.setattr(journal_service, "PRICE_LOAD_TIMEOUT_SECONDS", 0.01)
     # Drain this test's worker before restoring monkeypatches, including timeout.
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -203,10 +229,16 @@ def test_journal_real_wrapper_retains_saved_records_and_status(monkeypatch, mode
 
 
 def test_journal_empty_history_default_cutoff(monkeypatch):
-    async def load(token):
+    monkeypatch.delenv("STOCK_COMP_ACTIVITY_HISTORY_ENABLED", raising=False)
+    calls = []
+    async def load(token, rpc, args):
+        calls.append((token, rpc, args))
         return []
-    monkeypatch.setattr(public_app, "load_plan_history", load)
+    monkeypatch.setattr(journal_service, "_call_rpc", load)
     result = signed_in().get(ROUTES[1]).json()
+    assert "next_cursor" not in result
+    assert signed_in().get(ROUTES[1], params={"cursor": "00000000-0000-4000-8000-000000000001"}).status_code == 409
+    assert calls == [("caller-token", "get_account_plan_history", {"p_limit": 20})]
     assert result["asof"] == "2026-10-23"
     assert result["entries"] == []
     assert result["fetch_request"] is None
@@ -214,9 +246,23 @@ def test_journal_empty_history_default_cutoff(monkeypatch):
     assert result["warnings"] == []
 
 
-def test_journal_has_no_query_parameters():
-    operation = public_app.create_app().openapi()["paths"][ROUTES[1]]["get"]
-    assert not any(parameter["in"] == "query" for parameter in operation.get("parameters", []))
+def test_journal_pages_resume_at_first_unread_plan_and_do_not_assess_lookahead(monkeypatch):
+    monkeypatch.setenv("STOCK_COMP_ACTIVITY_HISTORY_ENABLED", "true")
+    from uuid import UUID
+    ids = [str(UUID(int=n)) for n in range(1, 8)]
+    rows = [{"id": i, "recommendations": []} for i in ids]
+    calls = []
+    async def load(token, rpc, args):
+        calls.append((token, args["p_start_plan_id"]))
+        start = ids.index(args["p_start_plan_id"]) if args["p_start_plan_id"] else 0
+        return rows[start:start + args["p_limit"]]
+    monkeypatch.setattr(journal_service, "_call_rpc", load)
+    first = signed_in().get(ROUTES[1]).json()
+    last = signed_in().get(ROUTES[1], params={"cursor": first["next_cursor"]}).json()
+    assert first["source_history"] + last["source_history"] == rows
+    assert last["next_cursor"] is None
+    assert signed_in().get(ROUTES[1], params={"cursor": "bad"}).status_code == 422
+    assert calls == [("caller-token", None), ("caller-token", ids[5])]
 
 
 def test_journal_missing_storage_configuration(monkeypatch):
@@ -225,9 +271,9 @@ def test_journal_missing_storage_configuration(monkeypatch):
 
 
 def test_journal_propagates_storage_denial(monkeypatch):
-    async def denied(token):
+    async def denied(token, rpc, args):
         raise HTTPException(status_code=403, detail="Plan history access denied.")
-    monkeypatch.setattr(public_app, "load_plan_history", denied)
+    monkeypatch.setattr(journal_service, "_call_rpc", denied)
     response = signed_in().get(ROUTES[1])
     assert response.status_code == 403
     assert response.json() == {"detail": "Plan history access denied."}

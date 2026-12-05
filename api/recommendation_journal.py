@@ -126,6 +126,24 @@ def _return(prices, problem, sessions):
     return value, None
 
 
+def _plan_window(plan, cutoff):
+    signal = _signal_date(plan.get("market_as_of"))
+    generated = _generation_date(plan.get("generated_at"))
+    if signal is None or generated is None:
+        return signal, [], "invalid_recorded_timing"
+    if signal > generated:
+        return signal, [], "signal_date_after_generation"
+    if generated > cutoff:
+        return signal, [], "generation_not_yet_observable"
+    sessions = _sessions_after(generated)
+    return signal, sessions, None if sessions else "calendar_unavailable"
+
+
+def _ticker(rec):
+    raw = rec.get("ticker")
+    return raw.strip().upper() if isinstance(raw, str) else ""
+
+
 def build_recommendation_journal(
     history_rows, price_history_by_ticker=None, asof=None, *, max_symbols=MAX_SYMBOLS,
 ):
@@ -146,44 +164,37 @@ def build_recommendation_journal(
         raise ValueError(f"max_symbols must be between 1 and {MAX_SYMBOLS}")
     history = deepcopy(list(history_rows))
     cutoff = _cutoff(asof)
-    symbols = sorted({str(rec.get("ticker", "")).strip().upper()
-                      for plan in history for rec in plan.get("recommendations", [])
-                      if re.fullmatch(r"[A-Za-z0-9.^-]{1,32}", str(rec.get("ticker", "")).strip())})
-    needed = (["SPY"] + [ticker for ticker in symbols if ticker != "SPY"]) if symbols else []
+    windows = [_plan_window(plan, cutoff) for plan in history]
+    starts, ends, symbols = [], [], set()
+    for plan, (_, sessions, _) in zip(history, windows):
+        matured = [sessions[h] for h in HORIZONS if h < len(sessions) and sessions[h] <= cutoff]
+        if matured and plan.get("recommendations"):
+            starts.append(sessions[0])
+            ends.append(matured[-1])
+            symbols.update(ticker for rec in plan["recommendations"]
+                           if re.fullmatch(r"[A-Z0-9.^-]{1,32}", ticker := _ticker(rec)))
+    needed = ["SPY", *sorted(symbols - {"SPY"})] if starts else []
     selected, deferred = needed[:max_symbols], needed[max_symbols:]
     supplied = price_history_by_ticker if price_history_by_ticker is not None else {}
     parsed = {symbol: _prices(supplied.get(symbol), cutoff) for symbol in selected}
-    entries, starts = [], []
-    for plan in history:
-        signal = _signal_date(plan.get("market_as_of"))
-        generated = _generation_date(plan.get("generated_at"))
-        problem = None
-        if signal is None or generated is None:
-            problem = "invalid_recorded_timing"
-        elif signal > generated:
-            problem = "signal_date_after_generation"
-        elif max(signal, generated) > cutoff:
-            problem = "generation_not_yet_observable"
-        sessions = _sessions_after(max(signal, generated)) if problem is None else []
-        if not sessions and problem is None:
-            problem = "calendar_unavailable"
-        if sessions and sessions[0] <= cutoff:
-            starts.append(sessions[0])
+    entries = []
+    for plan, (signal, sessions, problem) in zip(history, windows):
         for position, rec in enumerate(plan.get("recommendations", [])):
-            ticker = str(rec.get("ticker", "")).strip().upper()
-            row_problem = problem or ("symbol_limit" if ticker in deferred else
-                                      "invalid_ticker" if ticker not in selected else None)
+            ticker = _ticker(rec)
             outcomes = []
             for horizon in HORIZONS:
                 end = sessions[horizon] if len(sessions) > horizon else None
-                reason = row_problem
+                reason = problem
                 if reason is None:
                     reason = "calendar_unavailable" if end is None else "maturing" if end > cutoff else None
                 stock_return = spy_return = None
                 stock_reason = spy_reason = reason
                 if reason is None:
                     window = sessions[:horizon + 1]
-                    stock_return, stock_reason = _return(*parsed[ticker], window)
+                    if ticker in parsed:
+                        stock_return, stock_reason = _return(*parsed[ticker], window)
+                    else:
+                        stock_reason = "symbol_limit" if ticker in deferred else "invalid_ticker"
                     spy_return, spy_reason = _return(*parsed["SPY"], window)
                 paired = stock_return is not None and spy_return is not None
                 outcomes.append({
@@ -196,7 +207,7 @@ def build_recommendation_journal(
                     "status": "complete" if paired else "maturing" if reason == "maturing" else "unavailable",
                 })
             entries.append({
-                "plan_id": plan.get("id"), "recommendation_index": position,
+                "plan_id": plan.get("id"), "recommendation_index": position + plan.get("recommendation_offset", 0),
                 "strategy": plan.get("strategy"), "plan_status": plan.get("status"),
                 "generated_at": plan.get("generated_at"), "market_as_of": plan.get("market_as_of"),
                 "ticker": ticker, "status": rec.get("status"), "action": rec.get("action"),
@@ -210,7 +221,7 @@ def build_recommendation_journal(
         "needed_symbols": needed, "deferred_symbols": deferred,
         "fetch_request": {
             "tickers": selected,
-            "start_date": min(starts).isoformat(), "end_date": cutoff.isoformat(),
+            "start_date": min(starts).isoformat(), "end_date": max(ends).isoformat(),
         } if starts and selected else None,
         "methodology": {
             "kind": "post_publication_close_research_return",

@@ -10,6 +10,7 @@ import os
 import asyncio
 import math
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, status
@@ -38,15 +39,16 @@ from api.cloud_repository import (
     update_planning_profile,
 )
 from api.plan_service import build_cloud_plan, plan_payload
-from api.plan_jobs import PlanJobs
+from api.plan_jobs import SCAN_TIMEOUT, configured_plan_jobs
 from api.snapshot_visibility import visible_snapshot
 from api.portfolio_valuation import load_portfolio_valuation
+from api.holding_watch import HoldingWatchRequest, read_status as read_watch_status, configure as configure_watch
 from api.account_export import export_owned_account_data
 from api.account_deletion import preview_deletion, confirm_deletion
 from api.external_research import get_external_research
 from api.ticker_opinion import build_ticker_opinion, OpinionBusy
 from api.research_comparison import enrich_opinion
-from api.journal_service import load_journal
+from api.journal_service import load_journal_page
 from api.planning_profiles import (
     PlanningProfileWrite,
     PlanningProfileUpdate,
@@ -140,6 +142,7 @@ class PositionSnapshotRequest(BaseModel):
 
 
 class AccountUpdateRequest(AccountCreateRequest):
+    snapshot_cause: Literal["EDITOR_SAVE", "CSV_IMPORT", "PORTFOLIO_RESET"] | None = None
     positions: list[PositionSnapshotRequest] = Field(default_factory=list, max_length=200)
     expected_portfolio_version: int = Field(gt=0)
 
@@ -206,7 +209,7 @@ def create_app() -> FastAPI:
         allow_headers=["Authorization", "Content-Type", "X-Portfolio-Id"],
     )
     limiter = FixedWindowRateLimiter()
-    plan_jobs = PlanJobs()
+    plan_jobs = configured_plan_jobs()
     application.state.plan_jobs = plan_jobs
     read_limit = positive_int_env("STOCK_COMP_READ_RATE_LIMIT_PER_MINUTE", 120)
     write_limit = positive_int_env("STOCK_COMP_WRITE_RATE_LIMIT_PER_MINUTE", 20)
@@ -241,6 +244,7 @@ def create_app() -> FastAPI:
     def public_config() -> dict:
         return {
             "authentication_configured": bool((os.getenv("STOCK_COMP_SUPABASE_URL") or "").strip()),
+            "holding_watch_available": os.getenv("STOCK_COMP_HOLDING_WATCH_UI_ENABLED") == "true",
             "demo_mode": (os.getenv("STOCK_COMP_API_DEMO_MODE") or "").lower() in {"1", "true", "yes", "on"},
         }
 
@@ -257,6 +261,18 @@ def create_app() -> FastAPI:
                 detail="Authenticated account storage is not configured yet.",
             )
         return visible_snapshot(await load_account_snapshot(principal.access_token, account_id))
+
+    def require_watch_rollout():
+        if os.getenv("STOCK_COMP_HOLDING_WATCH_UI_ENABLED") != "true":
+            raise HTTPException(503, "Holding alerts are unavailable on this backend.")
+
+    @application.get("/v1/holding-watch/scoped", dependencies=[Depends(require_watch_rollout)])
+    async def holding_watch(principal: Principal = Depends(require_principal)) -> dict:
+        return await read_watch_status(principal)
+
+    @application.put("/v1/holding-watch/scoped", dependencies=[Depends(require_watch_rollout)])
+    async def save_holding_watch(request: HoldingWatchRequest, principal: Principal = Depends(require_principal)) -> dict:
+        return await configure_watch(principal, request.enabled, request.email_enabled, request.muted_classes)
 
     @application.get("/v1/portfolio-valuation")
     async def portfolio_valuation(principal: Principal = Depends(require_principal)) -> dict:
@@ -317,6 +333,7 @@ def create_app() -> FastAPI:
             snapshot_as_of=request.snapshot_as_of.isoformat(),
             positions=[position.model_dump() for position in request.positions],
             expected_portfolio_version=request.expected_portfolio_version,
+            **({"snapshot_cause": request.snapshot_cause} if request.snapshot_cause else {}),
         ))
 
     @application.get("/v1/strategies")
@@ -332,7 +349,7 @@ def create_app() -> FastAPI:
 
     @application.post("/v1/account-deletion/confirm")
     async def deletion_confirm(request: AccountDeletionRequest, principal: Principal = Depends(require_principal)) -> dict:
-        if plan_jobs.active is not None and plan_jobs.active.owner == principal.user_id:
+        if not principal.is_demo and principal.access_token and await plan_jobs.owner_active(principal.user_id):
             raise HTTPException(409, "Wait for your active market scan to finish before deleting the account.")
         return await confirm_deletion(principal, request.challenge, request.confirmation, request.acknowledged)
 
@@ -459,6 +476,7 @@ def create_app() -> FastAPI:
     @application.get("/v1/recommendation-journal")
     async def recommendation_journal(
         principal: Principal = Depends(require_principal),
+        cursor: str | None = None,
     ) -> dict:
         """Explicit refresh of caller-owned history with bounded cached prices."""
         if principal.is_demo:
@@ -467,7 +485,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=401, detail="Sign in to load your recommendation journal.")
         if not cloud_repository_configured():
             raise HTTPException(status_code=503, detail="Authenticated account storage is not configured yet.")
-        return await load_journal(await load_plan_history(principal.access_token))
+        return await load_journal_page(principal.access_token, cursor)
 
     @application.get("/v1/market/vix")
     async def vix_context(principal: Principal = Depends(require_principal)) -> dict:
@@ -498,31 +516,26 @@ def create_app() -> FastAPI:
             except asyncio.TimeoutError as error:
                 from time import monotonic
                 job.status, job.stage = "FAILED", "Scan time limit reached"
-                job.error = "The market scan exceeded its safety limit. No new plan was saved. Wait for price loading to finish before retrying."
+                job.error = SCAN_TIMEOUT
                 job.finished = monotonic()
                 # Python cannot stop a running thread. Retain the single scan
                 # slot until it exits; never let its late result reach storage.
-                await asyncio.gather(worker, return_exceptions=True)
+                await plan_jobs.drain(job, worker)
                 raise HTTPException(504, job.error) from error
             progress("Saving checked plan", "Rechecking the portfolio version before saving.")
             payload = plan_payload(current, generated)
-            await save_current_trading_plan(principal.access_token, payload, user_id=principal.user_id)
+            await plan_jobs.persist(job, payload, principal.access_token, save_current_trading_plan)
 
-        job = plan_jobs.start(principal.user_id, str(request.request_id), fingerprint, execute)
-        return job.public()
+        return await plan_jobs.admit(principal.user_id, str(request.request_id), fingerprint,
+                                     (current.get("plan") or {}).get("id"), execute)
 
     @application.get("/v1/plan-jobs/{job_id}")
     async def plan_job_status(job_id: UUID, principal: Principal = Depends(require_principal)):
         if principal.is_demo or not principal.access_token:
             raise HTTPException(403, "Sign in to read your scan progress.")
-        job = plan_jobs.get(principal.user_id, job_id)
+        job = await plan_jobs.lookup(principal.user_id, job_id)
         current = await load_account_snapshot(principal.access_token)
-        if job.fingerprint[0] != current["account"].get("id"):
-            raise HTTPException(404, "This scan belongs to a different portfolio.")
-        result = job.public()
-        if job.status == "SUCCEEDED":
-            result["snapshot"] = visible_snapshot(current)
-        return result
+        return job.with_snapshot(current)
 
     @application.post("/v1/plans/current")
     async def build_plan(

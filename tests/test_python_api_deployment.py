@@ -19,7 +19,7 @@ from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOYMENT = ROOT / "deployment" / "python-api"
-DOMAIN_PACKAGES = {"api", "data", "hybrid_research", "market", "paper_trading", "strategies"}
+DOMAIN_PACKAGES = {"api", "data", "hybrid_research", "market", "paper_trading", "strategies", "monitoring"}
 
 
 def _rules():
@@ -91,12 +91,15 @@ def test_context_is_deny_by_default_with_only_exact_reviewed_source_files():
         "deployment/python-api/serve.py",
     }
     assert all(Path(p).suffix == ".py" for p in allowed if p.split("/")[0] in DOMAIN_PACKAGES)
+    assert {p for p in allowed if p.startswith("monitoring/")} == {
+        "monitoring/__init__.py", "monitoring/storage.py",
+    }, "The API image must not include the scheduled runner or mail sender."
     assert not {"api/local_config.py", "api/run_local.py", "paper_trading/storage.py",
                 "paper_trading/ledger.py", "paper_trading/plan_store.py"} & allowed
 
 
 @pytest.mark.parametrize("directory", [
-    "", "api/", "data/", "hybrid_research/", "market/", "paper_trading/", "strategies/",
+    "", "api/", "data/", "hybrid_research/", "monitoring/", "market/", "paper_trading/", "strategies/",
     "deployment/python-api/", "paper_trading_data/", "data_cache/",
     "historical_data/", "build/", "dist/", ".git/", ".venv/", "sites/", "web/",
 ])
