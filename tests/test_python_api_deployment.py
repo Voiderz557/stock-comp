@@ -92,7 +92,7 @@ def test_context_is_deny_by_default_with_only_exact_reviewed_source_files():
     }
     assert all(Path(p).suffix == ".py" for p in allowed if p.split("/")[0] in DOMAIN_PACKAGES)
     assert {p for p in allowed if p.startswith("monitoring/")} == {
-        "monitoring/__init__.py", "monitoring/storage.py",
+        "monitoring/__init__.py", "monitoring/storage.py", "monitoring/shadow_comparison.py",
     }, "The API image must not include the scheduled runner or mail sender."
     assert not {"api/local_config.py", "api/run_local.py", "paper_trading/storage.py",
                 "paper_trading/ledger.py", "paper_trading/plan_store.py"} & allowed
@@ -262,6 +262,8 @@ health = client.get('/v1/health')
 assert health.status_code == 200 and health.json()['status'] == 'ok'
 assert client.get('/v1/snapshot').status_code == 503
 assert available_strategy_names()
+assert set(app.openapi()['paths']['/v1/research/shadow']) == {'get'}
+assert set(app.openapi()['paths']['/v1/research/shadow/compare']) == {'post'}
 assert '/v1/research/opinion/{ticker}' in app.openapi()['paths']
 assert 'post' in app.openapi()['paths']['/v1/research/qualitative/{ticker}']
 assert client.post('/v1/research/qualitative/NVDA', json={}).status_code == 503
